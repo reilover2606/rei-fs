@@ -446,7 +446,9 @@ class CoverageStats:
 
 
 FAST_SECONDS = 0.3              # below this a database is exact on every request
-MIN_REFRESH_SECONDS = 5.0       # on a big one, at most this often and 3x its computing time
+MIN_REFRESH_SECONDS = 20.0      # on a big one, at most this often and 15x its computing time:
+REFRESH_SPACING = 15            # a file changing every few seconds (an application's own
+                                # files) must not keep a core busy recomputing it
 _stats_cache: dict[str, CoverageStats] = {}
 _stats_lock = threading.Lock()
 _stats_compute = threading.Lock()
@@ -579,7 +581,7 @@ def coverage_stats(conn: sqlite3.Connection, policy: GoalPolicy = DEFAULT_POLICY
         if hit.seq == seq:
             return hit, False
         if hit.seconds > FAST_SECONDS and not conn.in_transaction:
-            if time.monotonic() - hit.at >= max(MIN_REFRESH_SECONDS, 3 * hit.seconds):
+            if time.monotonic() - hit.at >= max(MIN_REFRESH_SECONDS, REFRESH_SPACING * hit.seconds):
                 _refresh_in_background(db_file, policy)
             return hit, True
     with _stats_compute:   # one at a time; whoever waited finds the result of the one who ran

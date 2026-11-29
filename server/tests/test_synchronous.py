@@ -101,3 +101,50 @@ def test_synchronous_directories_are_scanned_every_few_seconds(env):
     assert 0 in priority.due_classes(env.conn, env.cfg, node, prefs)
     priority.record_scan(env.conn, node, {0}, time.time())
     assert 0 not in priority.due_classes(env.conn, env.cfg, node, prefs)
+
+
+def test_a_file_the_application_deleted_before_it_was_copied_is_no_failure(env):
+    """An instance application deletes (and later recreates) its own files: a transfer whose
+    source is gone is dropped quietly, not retried and not reported as a failed job."""
+    ssd = setup(env)
+    write(env.root / "live" / "tmp.dat", "scratch", mtime=2_000_000)
+    env.scan()
+    assert synchronous.run(env.conn, env.cfg) == 1
+    (env.root / "live" / "tmp.dat").unlink()                   # gone before the transfer
+    run_jobs(env)
+    job = env.conn.execute("SELECT * FROM jobs ORDER BY id DESC").fetchone()
+    assert job["status"] == "done" and job["hidden"] == 1      # not failed, still not listed
+    item = env.conn.execute("SELECT state, message, attempts FROM job_items"
+                            " WHERE vpath = '/live/tmp.dat'").fetchone()
+    assert item["state"] == "skipped" and item["message"].startswith(jobs.DROPPED)
+    assert item["attempts"] == 0
+    assert not (ssd / "live" / "tmp.dat").exists()
+
+
+def test_an_ordinary_job_still_reports_a_vanished_source(env):
+    env.add_node("ssd")
+    write(env.root / "docs" / "a.txt", "a", mtime=1_000_000)
+    env.scan()
+    jobs.create_transfer_job(env.conn, ["/docs/a.txt"], None, "ssd")
+    (env.root / "docs" / "a.txt").unlink()
+    run_jobs(env)
+    item = env.conn.execute("SELECT state, message FROM job_items WHERE vpath = '/docs/a.txt'"
+                            ).fetchone()
+    assert item["state"] == "pending" and "source missing" in item["message"]   # will retry
+    assert not item["message"].startswith(jobs.DROPPED)
+
+
+def test_an_application_deleting_or_renaming_its_files_raises_no_question(env):
+    ssd = setup(env)
+    write(env.root / "live" / "keep.txt", "k", mtime=1_000_000)
+    write(ssd / "live" / "keep.txt", "k", mtime=1_000_000)
+    env.scan()
+    (env.root / "live" / "a.txt").unlink()                     # deleted
+    (env.root / "live" / "keep.txt").rename(env.root / "live" / "kept.txt")   # renamed
+    env.scan()
+    assert env.decisions("missing") == []
+    assert env.decisions("rename") == []
+    copy = env.conn.execute("SELECT c.state FROM copies c JOIN vfiles f ON f.id = c.file_id"
+                            " WHERE f.vpath = '/live/a.txt' AND c.node_id = ("
+                            "SELECT id FROM nodes WHERE kind = 'server')").fetchone()
+    assert copy["state"] == "missing"                           # the index still knows it is gone

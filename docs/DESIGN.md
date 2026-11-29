@@ -633,6 +633,21 @@ index range of `dirs.path`, then their files, then their copies): starting from 
 and looking each one's directory up read all of them every time and kept a core busy. The sync
 thread is poked after a scan only if the scan changed something.
 
+An instance application owns its directory and does what it likes in it: it deletes files and
+recreates them later, renames them, rewrites them while they are being copied. So nothing there
+is asked about (a vanished or renamed file raises no `missing` or `rename` decision; the copy is
+still marked missing in the index), and a synchronous transfer whose source has gone, changed
+or cannot be read is **dropped** (item `skipped` with the message `dropped: …`, `jobs.DROPPED`),
+not retried and not counted as a failure, so the hidden job stays done and hidden. The next pass
+looks at what is there then. Problems on the destination side still fail the job as before.
+
+Coverage figures (Overview, Nodes) cost a pass over all copies (about a second at half a million
+files). On a big database they are recomputed in the background at most every 20 s and every 15
+times their own duration, however fast the change log moves: an application writing its files
+every few seconds used to keep a core busy that way. `reifs serve --profile 30` logs, every 30
+seconds, each thread's processor time and the places in the code where busy threads were seen
+(`profiler.py`), to find out what an idle server does.
+
 **Applications** (`apps.py`; Apps tab, `-`; `reifs app add|list|remove|token`). A registration is a
 name, a mode and a node; it returns a *token* (kept only as a hash) that the application sends as
 `Authorization: Bearer reifsapp_...`. The token reaches the `/api/app/...` endpoints and nothing else

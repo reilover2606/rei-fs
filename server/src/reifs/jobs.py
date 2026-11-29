@@ -352,11 +352,15 @@ def get_job(conn: sqlite3.Connection, job_id: int) -> sqlite3.Row:
     return row
 
 
+DROPPED = "dropped: "     # a synchronous item whose source was gone or changing: not a problem
+
+
 def unresolved_skips(conn: sqlite3.Connection, job_id: int) -> int:
     """Skipped items that nobody decided to skip (the user's own "skip" is an answer)."""
     return conn.execute(
         "SELECT COUNT(*) FROM job_items WHERE job_id = ? AND state = 'skipped'"
-        " AND IFNULL(message, '') != 'skipped by user'", (job_id,)).fetchone()[0]
+        " AND IFNULL(message, '') != 'skipped by user' AND IFNULL(message, '') NOT LIKE ?",
+        (job_id, DROPPED + "%")).fetchone()[0]
 
 
 def item_counts(conn: sqlite3.Connection, job_id: int) -> dict[str, int]:

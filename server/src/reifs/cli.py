@@ -737,6 +737,9 @@ def cmd_serve(args) -> None:
     cfg, conn = open_server(args.home)
     db.make_incremental(conn, cfg.db_path)
     conn.close()
+    if getattr(args, "profile", None):
+        from . import profiler
+        profiler.start(max(5, args.profile))
     # Scans and transfers run Python code for a long time. With the default 5 ms
     # switch interval a request thread waits for its turn at every step of its
     # work, which made the API crawl while a job ran. A short interval gives it back.
@@ -1375,6 +1378,8 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("serve", help="run the server: HTTPS API for the client + background work")
     s.add_argument("--listen", help="HOST:PORT (default: [server] listen in config.toml)")
     s.add_argument("-v", "--verbose", action="store_true")
+    s.add_argument("--profile", type=int, metavar="SECONDS",
+                   help="log every SECONDS which threads used the processor and where")
     s.set_defaults(func=cmd_serve)
 
     s = sub.add_parser("fingerprint", help="show the TLS certificate fingerprint")
