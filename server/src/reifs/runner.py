@@ -94,6 +94,7 @@ class _Runner:
         self.conn = conn
         self.cfg = cfg
         self.stop = stop
+        self._hidden_jobs: dict[int, bool] = {}
         user_progress = progress or (lambda _msg: None)
 
         def progress_and_check(msg: str) -> None:
@@ -267,6 +268,27 @@ class _Runner:
             self._set(item, "pending", msg)
         rep.waiting += 1
 
+    def _synchronizer(self, item) -> bool:
+        """Is the item part of a synchronous job (hidden from the job list)?"""
+        job = item["job_id"]
+        if job not in self._hidden_jobs:
+            row = self.conn.execute("SELECT hidden FROM jobs WHERE id = ?", (job,)).fetchone()
+            self._hidden_jobs[job] = bool(row and row["hidden"])
+        return self._hidden_jobs[job]
+
+    def _source_gone(self, item, rep: JobReport, msg: str, skip: bool = False) -> None:
+        """The source of an item turned out to be gone, changed or unreadable. For an ordinary
+        job that is a problem to report (and to retry). A synchronous directory belongs to an
+        application that deletes, rewrites and recreates its own files as it pleases, so there
+        the item is just dropped: the next pass looks at what is there then. No retries, no
+        failed job."""
+        if self._synchronizer(item):
+            self._skip(item, rep, jobs.DROPPED + msg)
+        elif skip:
+            self._skip(item, rep, msg)
+        else:
+            self._transient(item, rep, msg)
+
     def _transient(self, item, rep: JobReport, msg: str) -> None:
         attempts = item["attempts"] + 1
         final = attempts >= self.cfg.transfers.max_attempts
@@ -351,7 +373,7 @@ class _Runner:
             return None
         version = index.current_version(conn, fid)
         if version is None:
-            self._skip(item, rep, "no present copy anywhere")
+            self._source_gone(item, rep, "no present copy anywhere", skip=True)
             return None
 
         # Source: the given node, or any online node with the current version.
@@ -365,11 +387,11 @@ class _Runner:
         if item["src_node"]:
             source = next((c for c in copies if c["node_id"] == item["src_node"]), None)
             if source is None:
-                self._skip(item, rep, f"no longer on {self._name(item['src_node'])}")
+                self._source_gone(item, rep, f"no longer on {self._name(item['src_node'])}", skip=True)
                 return None
             if source["hash"] != version.hash:
-                self._skip(item, rep, f"the copy on {self._name(item['src_node'])}"
-                                      " is no longer the current version")
+                self._source_gone(item, rep, f"the copy on {self._name(item['src_node'])}"
+                                             " is no longer the current version", skip=True)
                 return None
             if source["node_id"] not in self.roots and source["node_id"] not in self.remote:
                 relayed = self._relay_source(item, rep, source)
@@ -405,8 +427,8 @@ class _Runner:
             try:
                 st = collections_.describe(src_phys, coll, with_hash=False, stop=self.stop)
             except FileNotFoundError:
-                self._transient(item, rep, f"source missing on {self._name(source['node_id'])}"
-                                           " (rescan that node)")
+                self._source_gone(item, rep, f"source missing on {self._name(source['node_id'])}"
+                                             " (rescan that node)")
                 return None
             src_stat = (st.size, st.mtime_ns)
         if src_root is not None and src_stat != (source["size"], source["mtime_ns"]):
@@ -415,7 +437,7 @@ class _Runner:
                 now = collections_.describe(src_phys, coll, stop=self.stop)
                 src_hash = now.hash
             except OSError as e:
-                self._transient(item, rep, f"cannot read source: {e.strerror or e}")
+                self._source_gone(item, rep, f"cannot read source: {e.strerror or e}")
                 return None
             size = now.size
             with db.transaction(conn):
@@ -424,7 +446,8 @@ class _Runner:
                     collections_.record_stats(conn, fid, source["node_id"], now.files, now.size)
             version = index.current_version(conn, fid)
             if version is None or version.hash != src_hash:
-                self._skip(item, rep, "source changed and is no longer the current version")
+                self._source_gone(item, rep, "source changed and is no longer the current version",
+                                  skip=True)
                 return None
 
         dst_phys = paths.to_physical(dst_root, vpath)
@@ -645,7 +668,7 @@ class _Runner:
                 msg = error or "file missing after transfer"
             else:
                 msg = "verification failed: content differs after transfer"
-            self._transient(p.item, rep, msg)
+            self._source_gone(p.item, rep, msg)
 
     # --- rename within a node ---------------------------------------------------
 

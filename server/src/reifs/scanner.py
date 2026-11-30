@@ -625,10 +625,13 @@ def _reconcile_one(conn, node_id: str, row, vpath: str, pool, stats, touched, pr
         return
     if row["state"] == "missing":
         return
+    # An application's own directory (synchronous): it deletes, renames and recreates files as
+    # it pleases, which is nothing to ask about.
+    synchronous = priority.sync_root(conn, vpath) is not None
     candidates = pool.get((row["hash"], row["size"]))
     pick = candidates.take(paths.basename(vpath)) if candidates else None
     if pick is not None:
-        rid = _handle_rename(conn, node_id, fid, vpath, pick[1], pick[0])
+        rid = _handle_rename(conn, node_id, fid, vpath, pick[1], pick[0], ask=not synchronous)
         if rid is not None:
             new_renames.append(rid)
         stats.renamed += 1
@@ -638,6 +641,10 @@ def _reconcile_one(conn, node_id: str, row, vpath: str, pool, stats, touched, pr
         (fid, node_id),
     )
     index.log_change(conn, node_id, vpath, "missing", fid=fid)
+    touched.add(fid)
+    stats.missing += 1
+    if synchronous:
+        return
     others = conn.execute(
         "SELECT COUNT(*) FROM copies WHERE file_id = ? AND node_id != ? AND state = 'present'",
         (fid, node_id),
@@ -645,12 +652,10 @@ def _reconcile_one(conn, node_id: str, row, vpath: str, pool, stats, touched, pr
     did = index.add_decision(conn, "missing", fid, node_id,
                              {"vpath": vpath, "other_copies": others})
     new_missing.append((did, vpath))
-    stats.missing += 1
-    touched.add(fid)
 
 
 def _handle_rename(conn, node_id: str, old_fid: int, old_vpath: str,
-                   new_fid: int, new_vpath: str) -> int | None:
+                   new_fid: int, new_vpath: str, ask: bool = True) -> int | None:
     index.copy_tags(conn, old_fid, new_fid)  # tags follow the rename
     conn.execute(
         "UPDATE files SET created = MIN(created, (SELECT created FROM files WHERE id = ?))"
@@ -663,7 +668,7 @@ def _handle_rename(conn, node_id: str, old_fid: int, old_vpath: str,
         )
     ]
     index.forget_copy(conn, old_fid, node_id)
-    if others:
+    if others and ask:
         return index.add_decision(conn, "rename", old_fid, node_id,
                                   {"from": old_vpath, "to": new_vpath, "nodes": others})
     return None
