@@ -350,6 +350,9 @@ void virtual_move(Context& ctx, std::vector<std::string> paths, const std::strin
         if (out.value("marked", 0) > 0)
           msg += ", " + std::to_string(out.value("marked", 0)) +
                  " duplicate cop(ies) marked for deletion";
+        json queued = out.value("queued", json::object());   // not a temporary: see Overview
+        for (auto& [server, n] : queued.items())
+          msg += "; " + n.dump() + " rename(s) wait until " + server + " is reachable";
         if (!out["skipped"].empty())
           msg += ", " + std::to_string(out["skipped"].size()) + " skipped";
         if (!out["errors"].empty()) {
@@ -500,8 +503,8 @@ class OverviewView : public View {
       bool on = replication_.value("auto_replicate", false);
       std::string q = on ? "Turn OFF automatic approval of backup copies?"
                          : "Turn ON automatic approval? Second copies of under-replicated files "
-                           "will then be made without asking (restores, renames and overwrites "
-                           "still wait for you).";
+                           "will then be made without asking (renames and overwrites still "
+                           "wait for you).";
       ctx_.dialogs->confirm(q, [this, on] {
         ctx_.send("/api/replication", {{"auto_replicate", !on}}, [this, on](json) {
           ctx_.notify(std::string("automatic approval ") + (on ? "off" : "on"));
@@ -546,7 +549,7 @@ class OverviewView : public View {
         text("Index") | bold,
         separator(),
         line("files", num("files") + "  (" + human_size(s.value("bytes", std::int64_t{0})) + ")"),
-        line("with at least 2 copies", num("satisfied"), Color::Green, true),
+        line("with enough copies", num("satisfied"), Color::Green, true),
         line("under-replicated", num("under_replicated"), Color::Red, under > 0),
         line("  with a single copy", num("single_copy"), Color::Red, s.value("single_copy", 0) > 0),
         line("divergent versions", num("divergent"), Color::Yellow, s.value("divergent", 0) > 0),
@@ -638,12 +641,23 @@ class OverviewView : public View {
                             Color::Yellow, true));
       work.push_back(text("Reading never waits for the write lock; only changes do.") | dim);
     }
+    // Files below the goal and nothing on its way for them: easy to miss, because planning does
+    // not run by itself unless it is configured to.
+    json last_plan = replication_.value("last_plan", json());
+    bool stuck = under > 0 && s.value("open_wanted", 0) == 0 && s.value("active_jobs", 0) == 0;
     std::string goal = std::to_string(replication_.value("copies", 2)) + " copies of every file";
     // Keep the json alive for the loop: .items() on a temporary dangles (C++20).
     json tag_copies = replication_.value("tag_copies", json::object());
     for (auto& [tag, n] : tag_copies.items())
       goal += ", " + n.dump() + " for '" + tag + "'";
     Elements backup = {text("Backups (goal: " + goal + ")") | bold, separator()};
+    if (stuck) {
+      bool nowhere = last_plan.is_object() && last_plan.value("no_destination", 0) > 0;
+      backup.push_back(paragraph(
+          std::to_string(under) + " file(s) have fewer copies than the goal and no copy is planned: " +
+          (nowhere ? "the last plan found no place for some of them (reasons below). "
+                   : "") + "Press p to plan backups now.") | color(Color::Red) | bold);
+    }
     bool autom = replication_.value("auto_replicate", false);
     backup.push_back(line("automatic approval", autom ? "on" : "off", Color::Green, autom));
     backup.push_back(line("open proposals", std::to_string(replication_.value("open_proposals", 0)),
@@ -1860,7 +1874,7 @@ class WantedView : public View {
     root_ = Renderer(menu_, [this] {
       std::string shown = total_ > static_cast<int>(items_.size())
                               ? " (showing " + std::to_string(items_.size()) + " of " +
-                                    std::to_string(total_) + "; A approves all)"
+                                    std::to_string(total_) + "; A approves all of them)"
                               : "";
       return vbox({list_panel(std::to_string(items_.size()) + " proposed job(s), " +
                                   std::to_string(checked_.size()) + " selected" + shown + note_,
@@ -1877,7 +1891,8 @@ class WantedView : public View {
   void refresh() override {
     ctx_.get("/api/wanted?everywhere=1", [this](json out) {
       items_ = out["wanted"];
-      total_ = std::max(out.value("total", 0), static_cast<int>(items_.size()));
+      total_ = std::max(out.value("total_everywhere", out.value("total", 0)),
+                        static_cast<int>(items_.size()));
       note_ = unreachable_note(out);
       std::set<std::string> still;
       for (const auto& w : items_)
@@ -1982,12 +1997,12 @@ class WantedView : public View {
     if (key(e, "a")) return act("approve", false), true;
     if (key(e, "x")) return act("reject", false), true;
     if (key(e, "A")) {
-      ctx_.dialogs->confirm("Approve all " + std::to_string(items_.size()) + " proposals?",
+      ctx_.dialogs->confirm("Approve all " + std::to_string(total_) + " proposals?",
                             [this] { act("approve", true); });
       return true;
     }
     if (key(e, "X")) {
-      ctx_.dialogs->confirm("Reject all " + std::to_string(items_.size()) + " proposals?",
+      ctx_.dialogs->confirm("Reject all " + std::to_string(total_) + " proposals?",
                             [this] { act("reject", true); });
       return true;
     }
@@ -2044,7 +2059,8 @@ class JobsView : public View {
                           (j.value("issues", 0) > 0
                                ? "[" + std::to_string(j.value("issues", 0)) + " NOT done] "
                                : std::string()) +
-                          j.value("description", "") + where_suffix(ctx_, j));
+                          j.value("description", "") + where_suffix(ctx_, j) +
+                          (j.value("progress", "").empty() ? "" : "  (" + j.value("progress", "") + ")"));
       selected_ = reselect(items_, keep, key_of, selected_);
       load_detail();
     }, "jobs");
@@ -2078,6 +2094,9 @@ class JobsView : public View {
                      label_value("status", j.value("status", "")),
                      label_value("server", server_name),
                      label_value("created", j.value("created", "").substr(0, 19))};
+    if (!j.value("progress", "").empty())
+      rows.push_back(label_value("progress", paragraph(j.value("progress", "")) |
+                                                 color(Color::Green)));
     std::string counts;
     for (auto& [k, v] : j["counts"].items()) counts += k + " " + v.dump() + "  ";
     rows.push_back(label_value("items", counts));
@@ -2510,7 +2529,7 @@ class NodesView : public View {
     }
     if (key(e, "c")) {   // does the index account for everything on the disk?
       ctx_.notify("checking " + name + " (reads the whole folder; may take a while)...");
-      ctx_.get("/api/nodes/" + url_encode(name) + "/audit", [this, name](json out) {
+      ctx_.get_slow("/api/nodes/" + url_encode(name) + "/audit", [this, name](json out) {
         std::string body = std::to_string(out.value("files_on_disk", 0)) + " files on disk, " +
                            std::to_string(out.value("files_indexed", 0)) + " in the index.\n";
         auto list = [&body](const json& items, const char* lead) {
@@ -2542,7 +2561,7 @@ class NodesView : public View {
           body += "\nA scan (s) indexes new files; the rest is left out on purpose "
                   "(see [scan] in the config).";
         ctx_.dialogs->info("Check of " + name, body);
-      });
+      }, "audit-" + name);
       return true;
     }
     if (key(e, "m")) {   // change where the node's folder is

@@ -93,6 +93,10 @@ struct Context {
   void run(bool write, std::function<json(Api&)> work, std::function<void(json)> done,
            const std::string& key = "", std::function<void()> on_error = {});
   void get(const std::string& path, std::function<void(json)> done, const std::string& key = "");
+  // For what the server may need minutes for (reading a whole drive): on a connection of its
+  // own, so that every other tab goes on, and not counted as "waiting for the server".
+  void get_slow(const std::string& path, std::function<void(json)> done,
+                const std::string& key = "");
   void send(const std::string& path, json body = json::object(),
             std::function<void(json)> done = {});
   // Requests not answered yet, and how long the oldest has been waiting.
@@ -110,14 +114,17 @@ struct Context {
   std::chrono::steady_clock::time_point connected_at = std::chrono::steady_clock::now();
 
  private:
+  enum class Lane { Read, Write, Slow };
+  void submit(Lane lane, std::function<json(Api&)> work, std::function<void(json)> done,
+              const std::string& key, std::function<void()> on_error);
   void finish(std::uint64_t id);
 
   mutable std::mutex status_mutex_;
   json status_ = json::object();
   std::string poll_error_;
 
-  std::unique_ptr<Api> read_api_, write_api_;
-  Executor read_exec_, write_exec_;
+  std::unique_ptr<Api> read_api_, write_api_, slow_api_;
+  Executor read_exec_, write_exec_, slow_exec_;
   std::function<void(std::function<void()>)> post_;
   std::atomic<bool> closing_{false};
   mutable std::mutex pending_mutex_;

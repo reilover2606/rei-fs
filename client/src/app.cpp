@@ -201,6 +201,8 @@ void Context::start_workers(Api& main, std::function<void(std::function<void()>)
   post_ = std::move(post);
   read_api_ = main.spawn();
   write_api_ = main.spawn();
+  slow_api_ = main.spawn();
+  slow_api_->set_read_timeout(660);   // the server itself gives up after ten minutes
   closing_ = false;
 }
 
@@ -208,12 +210,14 @@ void Context::abort_requests() {
   closing_ = true;
   if (read_api_) read_api_->abort();    // a request waiting for a server that does not answer
   if (write_api_) write_api_->abort();  // must not keep the program from quitting
+  if (slow_api_) slow_api_->abort();
 }
 
 void Context::stop_workers() {
   closing_ = true;
   read_exec_.stop();
   write_exec_.stop();
+  slow_exec_.stop();
 }
 
 void Context::finish(std::uint64_t id) {
@@ -236,14 +240,21 @@ double Context::oldest_pending_seconds() const {
 
 void Context::run(bool write, std::function<json(Api&)> work, std::function<void(json)> done,
                   const std::string& key, std::function<void()> on_error) {
+  submit(write ? Lane::Write : Lane::Read, std::move(work), std::move(done), key,
+         std::move(on_error));
+}
+
+void Context::submit(Lane lane, std::function<json(Api&)> work, std::function<void(json)> done,
+                     const std::string& key, std::function<void()> on_error) {
   if (closing_ || !read_api_) return;
   std::uint64_t id;
   {
     std::lock_guard lock(pending_mutex_);
     id = ++next_id_;
-    pending_[id] = std::chrono::steady_clock::now();
+    if (lane != Lane::Slow) pending_[id] = std::chrono::steady_clock::now();
   }
-  Api* api = (write ? write_api_ : read_api_).get();
+  Api* api = (lane == Lane::Write ? write_api_ : lane == Lane::Slow ? slow_api_ : read_api_).get();
+  Executor& executor = lane == Lane::Write ? write_exec_ : lane == Lane::Slow ? slow_exec_ : read_exec_;
   auto job = [this, api, id, work = std::move(work), done = std::move(done),
               on_error]() mutable {
     json result;
@@ -276,12 +287,17 @@ void Context::run(bool write, std::function<json(Api&)> work, std::function<void
     });
   };
   // A job dropped in favour of a newer one with the same key is simply forgotten.
-  (write ? write_exec_ : read_exec_).submit(key, std::move(job), [this, id] { finish(id); });
+  executor.submit(key, std::move(job), [this, id] { finish(id); });
 }
 
 void Context::get(const std::string& path, std::function<void(json)> done,
                   const std::string& key) {
   run(false, [path](Api& a) { return a.get(path); }, std::move(done), key);
+}
+
+void Context::get_slow(const std::string& path, std::function<void(json)> done,
+                       const std::string& key) {
+  submit(Lane::Slow, [path](Api& a) { return a.get(path); }, std::move(done), key, {});
 }
 
 void Context::send(const std::string& path, json body, std::function<void(json)> done) {
@@ -676,8 +692,9 @@ class App {
     // Two threads: the clock must keep ticking (the "waiting for the server" and
     // "working for ..." counters) even while a status request is stuck.
     ticker_ = std::thread([this] {
-      for (int tick = 0; poller_running_; ++tick) {
-        screen_.PostEvent(tick % 2 == 0 ? Event::Custom : Event::Special("tick"));
+      while (poller_running_) {
+        // Only a redraw. Event::Custom is for the views to poll, once per status (below).
+        screen_.PostEvent(Event::Special("tick"));
         std::unique_lock lock(poller_mutex_);
         poller_cv_.wait_for(lock, std::chrono::seconds(1), [this] { return !poller_running_; });
       }
