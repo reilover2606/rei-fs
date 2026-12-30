@@ -122,7 +122,7 @@ A scan walks a node root and reconciles it with the database.
 When a tracked copy vanishes from an online node, it is marked `missing` and
 a decision is pushed. Its options are:
 
-* **Lost: restore it.** Creates a wanted job to copy the current version back
+* **Lost: restore it.** Creates a job (no second approval) to copy the current version back
   from another node.
 * **Removed from this node only.** Forgets the copy. Replication policy may
   later propose a copy elsewhere if the file drops below two copies.
@@ -145,6 +145,12 @@ basenames match are preferred.
   user decides, `P` and `Q` are separate files and `Q` keeps a copy of `P`'s
   tags.
 
+An automatic scan only looks at the directories of one update priority, so a file moved from one
+priority to another vanishes in one scan and appears in another. Both orders are recognised: what
+is new since the last scan *of the vanished file's priority* is a candidate, and an open `missing`
+decision made since the last scan of the new place becomes a rename. Empty files all have the same
+content; they only match an empty file of the same name.
+
 ### 4.2b Unicode names
 
 Names are Unicode strings, stored and compared exactly (no normalisation, so
@@ -157,6 +163,35 @@ encoding is not UTF-8, and its output never fails on a character the terminal
 cannot show. rsync receives names as bytes (`--files-from` with NUL separators,
 UTF-8); the path of a node on a remote server is backslash-escaped for the
 remote shell when the client's rsync does not do it itself (before 3.2.4).
+
+### 4.3 Diverging versions (decision: `divergent`)
+
+When copies of the same vpath have different hashes, the copy with the
+newest mtime defines the current version. Copies with another hash are
+**stale** and do not count towards the two-copy goal. A `divergent`
+decision is pushed. Its options are:
+
+* **Update stale copies.** Creates a job that overwrites the stale copies
+  with the current version.
+* **Keep as is.** Dismissed until any of the copies changes again.
+
+The server never overwrites automatically.
+
+### 4.4 Non-portable names (flag: `portability`)
+
+A vpath is flagged non-portable when any component:
+
+* contains `< > : " \ | ? *` or control characters;
+* is a reserved Windows device name (`CON`, `PRN`, `AUX`, `NUL`, `COM1-9`,
+  `LPT1-9`, with or without extension);
+* ends with a dot or a space;
+* is longer than 255 bytes.
+
+A vpath is also flagged when it collides case-insensitively with another
+vpath. Flags are shown in the client. Flagged files are still fully managed
+and can be copied to any node whose capabilities allow them. A copy to an
+incompatible node is refused for that file and reported, not silently
+skipped.
 
 ### 4.5 Update priority
 
@@ -208,35 +243,6 @@ so the database is never held for long; one that cannot take that choice (restor
 that had no other copy) leaves the group and stays open on its own. Later findings for the
 same folder join the open group, and a group whose members were all settled meanwhile
 closes by itself.
-
-### 4.3 Diverging versions (decision: `divergent`)
-
-When copies of the same vpath have different hashes, the copy with the
-newest mtime defines the current version. Copies with another hash are
-**stale** and do not count towards the two-copy goal. A `divergent`
-decision is pushed. Its options are:
-
-* **Update stale copies.** Creates a job that overwrites the stale copies
-  with the current version.
-* **Keep as is.** Dismissed until any of the copies changes again.
-
-The server never overwrites automatically.
-
-### 4.4 Non-portable names (flag: `portability`)
-
-A vpath is flagged non-portable when any component:
-
-* contains `< > : " \ | ? *` or control characters;
-* is a reserved Windows device name (`CON`, `PRN`, `AUX`, `NUL`, `COM1-9`,
-  `LPT1-9`, with or without extension);
-* ends with a dot or a space;
-* is longer than 255 bytes.
-
-A vpath is also flagged when it collides case-insensitively with another
-vpath. Flags are shown in the client. Flagged files are still fully managed
-and can be copied to any node whose capabilities allow them. A copy to an
-incompatible node is refused for that file and reported, not silently
-skipped.
 
 ## 5. Jobs and transfers (milestone 2)
 
@@ -347,6 +353,22 @@ their files are moved away. `POST rmdir {path}` removes an *empty* directory
 nothing is ever deleted through it. Renaming or moving a directory (5.5) carries
 the directories made inside it along at once, and an existing empty directory is
 a name that merge combines with and preserve avoids.
+
+### 5.6b Cancelling, failing and starting again
+
+* Cancelling a running job stops it within about a second, also in the middle of a file. What
+  was copied stays. The other jobs go on.
+* An unexpected error counts as a failed attempt of the item it happened to. The rest of the job
+  and the jobs after it run all the same.
+* After a job, the files it copied **in that run** are looked at once more. Files copied by an
+  earlier run are not: a job can wait for a drive for weeks, and a file the user deleted in the
+  meantime must not come back.
+* A batch is written out to the disk (`syncfs`, or `fsync` per file where there is none) before
+  its copies are recorded or the source of a move is marked for deletion.
+* Proposals whose job was cancelled, failed or skipped them are open again ("not done: ..."), also
+  if the job ran on another server. Automatic approval leaves those to the user.
+* Half-copied files that no job needs any more are deleted from `.rei-fs/partial`.
+* `[transfers] bandwidth_kib` limits what is pulled from other servers.
 
 ### 5.7 Never "done" when it is not
 
@@ -727,23 +749,6 @@ pointers to it, and files that no other node holds. The database's free space is
   and the sync with other servers are not kept waiting. A member list is written, and later deleted,
   the same way; the archive is announced first and, if the list cannot be completed, taken back.
 
-### 5.20 Removing a node
-
-A node can be taken out of the index (Nodes tab `X`; `reifs node remove NAME [--force]`;
-`nodes.remove_node`). Its drive and files are never touched: rei-fs forgets its copies,
-decisions, proposals, jobs, schedules and application registrations, the change-log
-pointers to it, and files that no other node holds. The database's free space is given back.
-
-* A node of this server is announced as removed (a `node` entry with `removed`), so every server
-  forgets it. Adding the folder again gives the same node back (its ID file keeps the id).
-* A node of another server can be removed here only while that server is not answering (or with
-  `--force`): that is how what is left of a server that was reset (new database, new identity,
-  same name) is cleaned up. The other servers must do the same on their side. When it was the last
-  node of such a server, the server is forgotten too; what a third server still forwards of its log
-  is not applied again (the progress vector is kept).
-* The Nodes tab says "UNREACHABLE: an old server of the same name is online" for such leftovers.
-* The server's own node cannot be removed.
-
 ### 5.21 The write lock: what was measured, and why the database is not split (yet)
 
 `db.lock_stats()` (and `GET /api/locks`) say, per kind of write transaction, how often it ran, how long
@@ -773,47 +778,6 @@ simple), a transaction that changes both (a transfer finishing: the copy and the
 be atomic in WAL mode, and the gain is for writers that, with the queue, already wait a fraction of a
 second. It is the next step if `lock_stats` still shows the small writers waiting behind the index
 under real load.
-
-### 5.22c Planning backups on request
-
-Planning reads the whole index, which on a big one is seconds to minutes of work, so it no longer
-runs by itself: `[replication] auto_plan` is **false** by default. It runs when asked: the Wanted tab,
-key `p` (`POST /api/replication/plan`), or `reifs replicate plan`. With `auto_plan = true` the
-old behaviour returns (after each scan, and every few minutes while the index changes). The
-proposals, and `auto_replicate` approving them, are unchanged.
-
-### 5.22a When the database is compacted
-
-* **Periodically (new):** every `[database] vacuum_hours` (6; 0 = never) the worker looks at the
-  file, and if at least `min_free_percent` (10) of it, and 32 MiB, is free room left by deleted rows,
-  it gives that back to the disk (`db.reclaim`: `PRAGMA incremental_vacuum` in steps of 4,000
-  pages, each a write transaction in the lock queue, with a checkpoint at the end; up to two
-  minutes a time, the rest at the next round). It is not a rebuild of the file, so it needs no extra
-  disk space and no exclusive access.
-* **After an operation that frees a lot:** packing, dropping an archive, removing the originals on
-  another node, removing or resetting a node.
-* **Once, to make this possible:** a database made by an older version is rebuilt (`VACUUM`) when the
-  server starts (`db.make_incremental`), and after the upgrade to version 16.
-* **By hand:** `reifs db vacuum` (a full rebuild; needs about the file's size in free disk space
-  and the server not to be using the database).
-
-### 5.22b Why forgetting a million copies took hours on a spinning disk
-
-The index of the copies by hash (`copies_hash`) and the one of the files by the number of their
-path (`files_vhash`) are ordered *randomly* by design. Deleting a row from a table changes each of its
-indexes where that row sits, so every copy forgotten touched pages all over a database of many
-gigabytes: a seek or two per row, which on a spinning disk (100-200 a second) is a few dozen rows
-a second, and with SQLite's default 2 MB cache nothing of it stays in memory. (Measured on a SATA SSD
-in a test; the speed test, `reifs db speed`, shows what a given disk does.)
-
-So a forgetting of 100,000 copies or more (`nodes.BIG_FORGET`: reset, removing a node) takes those two
-indexes out for its duration (`db.without_hash_indexes`) and builds them again at the end in one
-sorted pass, which is mostly sequential. The deletion itself is as before (500 rows per
-transaction); the rebuilding at the end is a long transaction (about a minute per few million
-rows). While they are out: what is written meanwhile still works; the case-collision flags of files
-added meanwhile are checked afterwards (`deferred_case`); the names of the dropped indexes are
-recorded in `meta`, and a server that is killed in the middle builds them again when it starts
-(`db.repair_dropped_indexes`). The worker's page cache is `[database] cache_mb` (128).
 
 ### 5.22 Resetting a node, and opaque directories
 
@@ -863,6 +827,54 @@ backing it up, moving and renaming it (its setting moves with it), versions, tag
 * Limits: the fingerprint costs a `stat` per file at every scan of the directory (give it a lazy update
   priority), and two nodes whose file systems keep modification times differently (FAT against
   NTFS) can see slightly different fingerprints of the same files.
+
+### 5.22a When the database is compacted
+
+* **Periodically (new):** every `[database] vacuum_hours` (6; 0 = never) the worker looks at the
+  file, and if at least `min_free_percent` (10) of it, and 32 MiB, is free room left by deleted rows,
+  it gives that back to the disk (`db.reclaim`: `PRAGMA incremental_vacuum` in steps of 4,000
+  pages, each a write transaction in the lock queue, with a checkpoint at the end; up to two
+  minutes a time, the rest at the next round). It is not a rebuild of the file, so it needs no extra
+  disk space and no exclusive access.
+* **After an operation that frees a lot:** packing, dropping an archive, removing the originals on
+  another node, removing or resetting a node.
+* **Once, to make this possible:** a database made by an older version is rebuilt (`VACUUM`) when the
+  server starts (`db.make_incremental`), and after the upgrade to version 16.
+* **By hand:** `reifs db vacuum` (a full rebuild; needs about the file's size in free disk space
+  and the server not to be using the database).
+
+### 5.22b Why forgetting a million copies took hours on a spinning disk
+
+The index of the copies by hash (`copies_hash`) and the one of the files by the number of their
+path (`files_vhash`) are ordered *randomly* by design. Deleting a row from a table changes each of its
+indexes where that row sits, so every copy forgotten touched pages all over a database of many
+gigabytes: a seek or two per row, which on a spinning disk (100-200 a second) is a few dozen rows
+a second, and with SQLite's default 2 MB cache nothing of it stays in memory. (Measured on a SATA SSD
+in a test; the speed test, `reifs db speed`, shows what a given disk does.)
+
+So a forgetting of 100,000 copies or more (`nodes.BIG_FORGET`: reset, removing a node) takes those two
+indexes out for its duration (`db.without_hash_indexes`) and builds them again at the end in one
+sorted pass, which is mostly sequential. The deletion itself is as before (500 rows per
+transaction); the rebuilding at the end is a long transaction (about a minute per few million
+rows). While they are out: what is written meanwhile still works; the case-collision flags of files
+added meanwhile are checked afterwards (`deferred_case`); the names of the dropped indexes are
+recorded in `meta`, and a server that is killed in the middle builds them again when it starts
+(`db.repair_dropped_indexes`). The worker's page cache is `[database] cache_mb` (128).
+
+### 5.22c Planning backups on request
+
+Planning reads the whole index, which on a big one is seconds to minutes of work, so it no longer
+runs by itself: `[replication] auto_plan` is **false** by default. It runs when asked: the Wanted tab,
+key `p` (`POST /api/replication/plan`), or `reifs replication plan`. With `auto_plan = true` the
+old behaviour returns (after each scan, and every few minutes while the index changes). The
+proposals, and `auto_replicate` approving them, are unchanged.
+
+### 5.23 Old records
+
+Every six hours the worker deletes finished jobs, settled decisions, proposals that were carried
+out and records of scans older than `[database] history_days` (90; 0 = keep), and all but the last
+1000 scans of each node. Everything open stays, and so do "keep as it is" answers and rejected
+proposals, which stop a question from being asked again.
 
 ## 6. Replication (milestone 5)
 
@@ -929,7 +941,7 @@ It is shown by `reifs replication` and on the client's Overview tab.
 * With automatic approval (`[server] auto_replicate`, toggled with
   `reifs replication auto on|off` or `a` on the Overview tab), replication
   proposals are approved as soon as they are made.
-* Restores, renames and overwrites come from the user's own decisions and
+* Renames and overwrites come from the user's own decisions and
   always wait for approval.
 
 ## 7. Metadata and server-to-server sync (milestone 4)
@@ -945,7 +957,15 @@ It is shown by `reifs replication` and on the client's Overview tab.
   * `mark`: deletion mark.
 
   Each entry carries its **origin server** and a **per-origin sequence
-  number**.
+  number**. The number comes from a counter (`meta.origin_seq`) that only goes
+  up. It used to be the highest number in the log + 1, but entries are deleted
+  (one per copy is kept), and the number of a deleted highest entry went to the
+  next one, which the peers then skipped as already seen: a removed copy stayed
+  listed on them, and counted as a good one.
+* Because of that, each server compares its list of the copies on a peer's nodes
+  with the peer's own, once per peer (`sync.compare_inventory`, `GET
+  peer/inventory`): copies the owner does not have are forgotten, and ones
+  unknown here are announced again (`POST peer/relog`).
 * A server pulls each peer's log from a cursor. Entries learned from one
   peer are appended to the local log, so they are passed on to servers that
   never talk to the origin directly (A–B–C: C learns about A through B). An
@@ -964,8 +984,11 @@ It is shown by `reifs replication` and on the client's Overview tab.
   raised by the node's owner. Decisions, wanted jobs and jobs are local to
   each server; the client sees them merged (see 7.4).
 * **Propagation timing.**
-  * The sync thread pulls every 30 s, or every 5 s while a peer is
-    unreachable.
+  * Each peer is pulled every 30 s, in a thread of its own: one that is asleep
+    (it takes 10 s to find out) delays nobody else. A peer that does not answer
+    is tried again after 5 s, then 10, 20, 40 and every 60 s, and at once when
+    it pokes us or the user asks for a sync.
+  * Connections between servers are kept open for up to 45 s and used again.
   * It also pulls immediately when poked. A server pokes its peers whenever
     it has new local facts, including facts written by the CLI in another
     process, and after it applied news from another peer.
@@ -974,7 +997,9 @@ It is shown by `reifs replication` and on the client's Overview tab.
   the sync thread, with retries while the peer is unreachable:
   * marking a moved source for deletion;
   * removing a mark;
-  * proposing a rename.
+  * proposing a rename;
+  * the renames of a move in the virtual tree, if the server cannot be reached
+    when it is made (they are sent in pieces below the size limit of a request).
 
   A refusal is final: for example, the owner refuses to mark a copy whose
   content changed since it was copied.
@@ -1067,7 +1092,8 @@ It is shown by `reifs replication` and on the client's Overview tab.
 Authentication: `POST /api/login {password}` checks the scrypt hash in the
 config and returns a random bearer token (12 h sliding expiry, in memory;
 a restarted server forgets tokens and the client logs in again). Failed
-logins are delayed by one second.
+logins are delayed by one second, and attempts from one address are checked one at a
+time (at most five wait), so many connections do not guess faster than one.
 
 Endpoints (all JSON, under `/api`):
 
@@ -1154,6 +1180,12 @@ max_depth = 3
 [rsync]
 path = "rsync"
 daemon_port = 7421            # read-only rsync daemon for paired servers
+
+[transfers]
+bandwidth_kib = 0             # limit for pulling from other servers, KiB/s (0 = none)
+
+[database]
+history_days = 90             # settled jobs, decisions and scans are kept this long (0 = ever)
 
 [replication]
 copies = 2                    # good copies every file should have

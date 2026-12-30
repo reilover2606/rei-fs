@@ -32,6 +32,7 @@ from dataclasses import dataclass, field
 from . import archives, db, index, jobs, nodes, opaque, paths, peers, priority, schedules, tolerance, vdirs
 
 MODES = ("merge", "preserve")
+REMOTE_CHUNK = 5000      # renames per request to another server
 
 
 class MoveError(Exception):
@@ -258,6 +259,8 @@ class Result:
     remote_jobs: list[tuple[str, int | None, int]] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     marked: int = 0
+    # Renames that wait for a server that cannot be reached now: its name -> how many.
+    queued: dict[str, int] = field(default_factory=dict)
 
 
 def describe(sources: list[str], dest: str, name: str | None) -> str:
@@ -316,14 +319,26 @@ def apply_plan(conn: sqlite3.Connection, plan: Plan, description: str) -> Result
     for (owner, node_id), pairs in remote.items():
         label = (conn.execute("SELECT name FROM servers WHERE id = ?", (owner,)).fetchone()
                  or [owner[:8]])[0]
-        try:
-            out = peers.forward(conn, owner, "POST", "/api/jobs",
-                                {"kind": "rename", "node": node_id, "renames": pairs,
-                                 "description": description}, timeout=60)
-        except peers.PeerError as e:
-            result.errors.append(f"{label}: {e}")
-            continue
-        result.remote_jobs.append((label, out.get("job_id"), int(out.get("items") or 0)))
+        # In pieces: a request has a size limit, and a big move is far beyond it.
+        unreachable = False
+        for chunk in peers.in_chunks(pairs, REMOTE_CHUNK):
+            body = {"kind": "rename", "node": node_id, "renames": chunk,
+                    "description": description}
+            if not unreachable:
+                try:
+                    out = peers.forward(conn, owner, "POST", "/api/jobs", body, timeout=60)
+                    result.remote_jobs.append((label, out.get("job_id"),
+                                               int(out.get("items") or 0)))
+                    continue
+                except peers.PeerError as e:
+                    if 400 <= e.status < 500 and e.status != 495:    # it says no
+                        result.errors.append(f"{label}: {e}")
+                        continue
+                    unreachable = True
+            # Our side has moved: the other one follows as soon as it is back.
+            with db.transaction(conn):
+                index.queue_peer_call(conn, owner, "/api/jobs", body)
+            result.queued[label] = result.queued.get(label, 0) + len(chunk)
     return result
 
 

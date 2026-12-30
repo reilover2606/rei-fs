@@ -22,6 +22,7 @@ import os
 import shutil
 import time
 import sqlite3
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -93,13 +94,13 @@ class _Runner:
                  stop: StopFn | None = None):
         self.conn = conn
         self.cfg = cfg
-        self.stop = stop
+        self.stop = self.global_stop = stop
         self._hidden_jobs: dict[int, bool] = {}
         user_progress = progress or (lambda _msg: None)
 
         def progress_and_check(msg: str) -> None:
             user_progress(msg)
-            check(stop)
+            check(self.stop)
 
         self.progress = progress_and_check
         self.roots: dict[str, Path] = {}
@@ -156,8 +157,47 @@ class _Runner:
             args = list(job_ids)
         reports = []
         for job in conn.execute(q + " ORDER BY id", args).fetchall():
-            reports.append(self.run_job(job))
+            try:
+                reports.append(self.run_job(job))
+            except (Stopped, sqlite3.Error):
+                raise
+            except Exception as e:  # noqa: BLE001
+                # One broken job must not keep the ones after it from running, for ever.
+                log.exception("job #%d failed unexpectedly", job["id"])
+                rep = JobReport(job["id"], job["description"], status="pending")
+                rep.note(job["description"], f"unexpected error: {e}")
+                reports.append(rep)
+        clean_partials(conn, self.cfg, self.roots)
         return reports
+
+    def _cancelled(self, job_id: int) -> bool:
+        r = self.conn.execute("SELECT status FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        return r is None or r[0] == "cancelled"
+
+    def _job_stop(self, job_id: int) -> StopFn:
+        """Stop when everything is stopped, or when this job is cancelled (looked up about
+        once a second: this is asked for all the time while rsync runs)."""
+        last, cancelled = [time.monotonic()], [False]
+
+        def stop() -> bool:
+            if self.global_stop is not None and self.global_stop():
+                return True
+            now = time.monotonic()
+            if not cancelled[0] and now - last[0] >= CANCEL_LOOK_SECONDS:
+                last[0] = now
+                cancelled[0] = self._cancelled(job_id)
+            return cancelled[0]
+        return stop
+
+    def _guard(self, item, rep: JobReport, fn) -> None:
+        """Run a step for one item: an unexpected error is a failed attempt of that item."""
+        try:
+            fn()
+        except (Stopped, sqlite3.Error):
+            raise
+        except Exception as e:  # noqa: BLE001
+            log.exception("job #%d: %s failed unexpectedly", rep.job_id, item["vpath"])
+            self._transient(item, rep, f"unexpected error: {e}")
 
     def run_job(self, job: sqlite3.Row) -> JobReport:
         conn = self.conn
@@ -168,40 +208,63 @@ class _Runner:
         items = conn.execute("SELECT * FROM job_items WHERE job_id = ? AND state = 'pending'"
                              " ORDER BY id", (job["id"],)).fetchall()
         self.total = len(items)
+        self.finished: set[int] = set()     # items done in this run (see _verify_done)
+        self.pace = _Pace(sum(i["size"] or 0 for i in items if i["op"] in ("copy", "overwrite")))
+        self.stop = self._job_stop(job["id"])
         batches: dict[tuple[str, str], list[Prepared]] = {}
+        sizes: dict[tuple, int] = {}
         max_files = max(1, self.cfg.transfers.batch_files)
         max_bytes = max(1, self.cfg.transfers.batch_mb) * 1024 * 1024
         try:
             for item in items:
                 check(self.stop)
+                if self._cancelled(job["id"]):
+                    raise Stopped("cancelled")
                 if item["op"] in TOOL_OPS:
-                    self._tool(item, rep)
+                    self._guard(item, rep, lambda: self._tool(item, rep))
                     continue
                 if item["op"] == "rename":
-                    self._rename(item, rep)
+                    self._guard(item, rep, lambda: self._rename(item, rep))
                     continue
-                prep = self._prepare(item, rep)
+                got: list[Prepared | None] = [None]
+
+                def prepare() -> None:
+                    got[0] = self._prepare(item, rep)
+
+                self._guard(item, rep, prepare)
+                prep = got[0]
                 if prep is None:
+                    self.pace.skip(item["size"] or 0)
                     continue
                 key = (prep.src_node, item["dst_node"], str(prep.dst_root),
                        getattr(prep.remote, "subpath", ""),
                        prep.collection and item["op"] == "overwrite")
                 batch = batches.setdefault(key, [])
                 batch.append(prep)
-                if len(batch) >= max_files or sum(p.size for p in batch) >= max_bytes:
-                    self._flush(batch, rep)
+                sizes[key] = sizes.get(key, 0) + prep.size
+                if len(batch) >= max_files or sizes[key] >= max_bytes:
+                    self._send(batch, rep)
                     batch.clear()
+                    sizes[key] = 0
             for batch in batches.values():
                 if batch:
-                    self._flush(batch, rep)
+                    self._send(batch, rep)
                     batch.clear()
-        except BaseException:
+        except BaseException as exc:
+            if isinstance(exc, Stopped) and self._cancelled(job["id"]) \
+                    and not (self.global_stop is not None and self.global_stop()):
+                # Only this job: what was done stays done, the others go on.
+                rep.status = "cancelled"
+                rep.note(job["description"], "cancelled")
+                return rep
             with db.transaction(conn):
                 # Finished items keep their state; anything in flight is redone.
                 conn.execute("UPDATE job_items SET state = 'pending', message = 'interrupted'"
                              " WHERE job_id = ? AND state = 'running'", (job["id"],))
                 jobs.refresh_status(conn, job["id"])
             raise
+        finally:
+            self.stop = self.global_stop
         self._verify_done(job["id"], rep)
         with db.transaction(conn):
             rep.status = jobs.refresh_status(conn, job["id"], after_run=True)
@@ -212,12 +275,16 @@ class _Runner:
 
         A transfer is verified by hash when it ends; this checks that the files
         are still there (and of the recorded size) once the whole job is over. A file
-        that is not goes back to pending, and the job says so instead of "done".
+        that is not goes back to pending, and the job says so instead of "done". Only what
+        THIS run copied: a job can wait for a drive for weeks, and a file the user deleted
+        meanwhile is not to be brought back.
         """
         conn = self.conn
         lost = 0
         for item in conn.execute("SELECT * FROM job_items WHERE job_id = ? AND state = 'done'"
                                  " AND op IN ('copy', 'overwrite')", (job_id,)).fetchall():
+            if item["id"] not in self.finished:
+                continue
             root = self.roots.get(item["dst_node"])
             if root is None:
                 continue  # not attached here: its owner is the one who can look
@@ -251,8 +318,10 @@ class _Runner:
     def _set(self, item, state: str, message: str | None = None, attempt: bool = False) -> None:
         self.conn.execute(
             "UPDATE job_items SET state = ?, message = ?, updated = ?,"
-            " attempts = attempts + ? WHERE id = ?",
-            (state, message, db.now(), int(attempt), item["id"]),
+            " attempts = attempts + ? WHERE id = ?"
+            # Cancelled meanwhile: only having been done all the same changes that.
+            " AND (state != 'cancelled' OR ? = 'done')",
+            (state, message, db.now(), int(attempt), item["id"], state),
         )
 
     def _skip(self, item, rep: JobReport, msg: str) -> None:
@@ -312,6 +381,7 @@ class _Runner:
             # meanwhile, its owner refuses.
             index.mark_copy(self.conn, fid, src_node, True, expect_hash=expected_hash)
         self._set(item, "done", msg)
+        self.finished.add(item["id"])
         if item["fetch"] == 2:
             relay.set_state(self.conn, item["serves"], "ready")
         if item["wanted_id"]:
@@ -608,15 +678,27 @@ class _Runner:
             return collections_.Described(st.st_size, st.st_mtime_ns, row["hash"])
         return collections_.Described(st.st_size, st.st_mtime_ns, hash_file(phys))
 
+    def _send(self, batch: list[Prepared], rep: JobReport) -> None:
+        try:
+            self._flush(batch, rep)
+        except (Stopped, sqlite3.Error):
+            raise
+        except Exception as e:  # noqa: BLE001
+            log.exception("job #%d: a batch failed unexpectedly", rep.job_id)
+            for p in batch:
+                r = self.conn.execute("SELECT state FROM job_items WHERE id = ?",
+                                      (p.item["id"],)).fetchone()
+                if r is not None and r[0] == "running":
+                    self._transient(p.item, rep, f"unexpected error: {e}")
+
     def _flush(self, batch: list[Prepared], rep: JobReport) -> None:
         first = batch[0]
-        base_bytes = rep.bytes
         names = f"{self._name(first.src_node)} -> {self._name(first.item['dst_node'])}"
         self.progress(f"job #{rep.job_id}: {names}: sending {len(batch)} file(s)")
 
         def on_bytes(n: int) -> None:
             self.progress(f"job #{rep.job_id}: {names}: {rep.done}/{self.total} files,"
-                          f" {_human(base_bytes + n)}")
+                          f" {self.pace.text(n)}")
 
         result = transfer.run_batch(self.cfg, first.src_root, first.dst_root,
                                     [p.item["vpath"].lstrip("/") for p in batch], on_bytes,
@@ -628,6 +710,10 @@ class _Runner:
         if result.returncode != 0:
             lines = [ln for ln in result.stderr.splitlines() if ln.strip()]
             error = f"rsync exit {result.returncode}: " + (lines[0] if lines else "no output")
+        self.pace.add(sum(p.size for p in batch))
+        # On the disk for good before anything is recorded or a source is marked for deletion.
+        transfer.flush_to_disk(first.dst_root, [paths.to_physical(p.dst_root, p.item["vpath"])
+                                                for p in batch])
         for p in batch:
             dst = p.item["dst_node"]
             self.reserved[dst] = max(0, self.reserved.get(dst, 0) - p.size)
@@ -706,7 +792,7 @@ class _Runner:
                     pass
 
         def stop() -> bool:
-            if self.stop is not None and self.stop():
+            if self.global_stop is not None and self.global_stop():
                 return True
             now = time.monotonic()
             if now - last_look[0] >= CANCEL_LOOK_SECONDS:
@@ -817,6 +903,77 @@ class _Runner:
             index.forget_copy(conn, fid, node)
             self._finish(item, None, rep, 0, f"renamed to {new}")
         fsops.prune(root, paths.parent(old))
+
+
+class _Pace:
+    """How fast a job goes and how long it still needs, from the last half minute."""
+
+    WINDOW = 30.0
+
+    def __init__(self, total: int):
+        self.total, self.base = total, 0
+        self.seen: deque[tuple[float, int]] = deque()
+
+    def add(self, n: int) -> None:
+        self.base += n
+
+    def skip(self, n: int) -> None:
+        """An item that needs no transfer (already there, waiting, skipped)."""
+        self.total = max(0, self.total - n)
+
+    def text(self, n: int) -> str:
+        now, sent = time.monotonic(), self.base + n
+        self.seen.append((now, sent))
+        while len(self.seen) > 2 and now - self.seen[0][0] > self.WINDOW:
+            self.seen.popleft()
+        out = f"{_human(sent)} of {_human(max(self.total, sent))}"
+        began, before = self.seen[0]
+        if now - began < 1.0 or sent <= before:
+            return out
+        rate = (sent - before) / (now - began)
+        return f"{out}, {_human(int(rate))}/s, {_left((self.total - sent) / rate)} left"
+
+
+def _left(seconds: float) -> str:
+    s = max(0, int(seconds))
+    if s < 60:
+        return f"{s} s"
+    if s < 3600:
+        return f"{s // 60} min"
+    return f"{s // 3600} h {s % 3600 // 60:02d} min"
+
+
+def clean_partials(conn: sqlite3.Connection, cfg: Config, roots: dict[str, Path]) -> int:
+    """Delete the half-copied files that no job will go on with (it was cancelled or failed).
+    The caller holds the server lock. Returns the bytes freed."""
+    freed = 0
+    for node_id, root in roots.items():
+        areas = [root, root / cfg.storage.fetch_dir.strip("/")]
+        found = [p for a in areas if (a / transfer.SCRATCH / "partial").is_dir()
+                 for p in (a / transfer.SCRATCH / "partial").rglob("*") if p.is_file()]
+        if not found:
+            continue
+        needed, whole = set(), False
+        for (vpath,) in conn.execute(
+                "SELECT i.vpath FROM job_items i JOIN jobs j ON j.id = i.job_id"
+                " WHERE i.dst_node = ? AND i.op IN ('copy', 'overwrite')"
+                " AND i.state IN ('pending', 'running', 'conflict')"
+                " AND j.status != 'cancelled'", (node_id,)):
+            needed.add(paths.basename(vpath))
+            whole = whole or collections_.is_collection(conn, vpath)
+        if whole:
+            continue      # a whole directory is on its way: the names inside are not known here
+        for p in found:
+            if p.name not in needed:
+                try:
+                    size = p.stat().st_size
+                    p.unlink()
+                    freed += size
+                except OSError:
+                    pass
+    if freed:
+        log.info("removed %s of half-copied files nobody needs", _human(freed))
+    return freed
 
 
 def _human(n: int) -> str:

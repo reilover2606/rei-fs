@@ -274,7 +274,8 @@ def _wanted_rows(conn, ids: list[int] | None) -> list[sqlite3.Row]:
 APPROVE_CHUNK = 500   # proposals turned into job items per transaction
 
 
-def approve_wanted(conn: sqlite3.Connection, ids: list[int] | None) -> CreateReport:
+def approve_wanted(conn: sqlite3.Connection, ids: list[int] | None,
+                   what: str = "") -> CreateReport:
     """Turn open wanted entries (all if ids is None) into one job.
 
     Done in short transactions: with thousands of proposals one big transaction held the
@@ -319,7 +320,8 @@ def approve_wanted(conn: sqlite3.Connection, ids: list[int] | None) -> CreateRep
             approved.append(w["id"])
         with db.transaction(conn, "approving proposals"):
             if inserts and job_id is None:
-                job_id = _new_job(conn, "wanted", f"{len(rows)} approved proposal(s)")
+                job_id = _new_job(conn, "wanted", f"{what} {len(rows)} file(s)" if what
+                                  else f"{len(rows)} approved proposal(s)")
             conn.executemany("UPDATE wanted SET status = 'rejected' WHERE id = ?",
                              [(i,) for i in rejected])
             conn.executemany(
@@ -403,7 +405,17 @@ def cancel_job(conn: sqlite3.Connection, job_id: int) -> int:
             " AND status = 'open' AND json_extract(data, '$.job_id') = ?", (db.now(), job_id))
         conn.execute("UPDATE jobs SET status = 'cancelled', finished = ? WHERE id = ?",
                      (db.now(), job_id))
+        # Its proposals were not carried out: they are open again, for the user to decide.
+        conn.execute(
+            "UPDATE wanted SET status = 'open', message = ? WHERE status = 'approved' AND id IN"
+            " (SELECT wanted_id FROM job_items WHERE job_id = ? AND state = 'cancelled')",
+            (f"{NOT_DONE}job #{job_id} was cancelled", job_id))
     return n
+
+
+# Starts the message of a proposal that was approved but not carried out. Automatic approval
+# leaves these alone: approving them again by itself would undo the user's cancellation.
+NOT_DONE = "not done: "
 
 
 def retry_job(conn: sqlite3.Connection, job_id: int) -> int:

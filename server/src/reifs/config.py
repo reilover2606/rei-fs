@@ -126,7 +126,7 @@ class ReplicationSection:
     max_proposals: int = 10000
     max_examined: int = 100000
     # Plan backups by itself (after scans, and every few minutes while the index changes).
-    # Off: planning runs when asked (the Wanted tab, key p; reifs replicate plan).
+    # Off: planning runs when asked (the Wanted tab, key p; reifs replication plan).
     auto_plan: bool = False
 
 
@@ -149,6 +149,9 @@ class TransfersSection:
     batch_mb: int = 1024
     min_free_mb: int = 512
     max_attempts: int = 5
+    # Limit for files pulled from other servers, in KiB per second (0 = none). Copies between
+    # drives of this machine are not limited.
+    bandwidth_kib: int = 0
 
 
 @dataclass
@@ -161,6 +164,8 @@ class DatabaseSection:
     # database. Big jobs touch pages all over a big database; with this much of it in memory
     # they do not each cost a disk seek. The default of SQLite is 2 MB.
     cache_mb: int = 128
+    # Finished jobs, settled decisions and scan records older than this are deleted (0 = keep).
+    history_days: int = 90
 
 
 @dataclass
@@ -221,8 +226,25 @@ class Config:
     def save(self) -> None:
         self.home.mkdir(parents=True, exist_ok=True)
         tmp = self.config_path.with_suffix(".toml.tmp")
-        tmp.write_text(self.render(), encoding="utf-8")
+        tmp.unlink(missing_ok=True)
+        # It holds the hash of the admin password: for the owner's eyes only from the start.
+        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w",
+                  encoding="utf-8") as f:
+            f.write(self.render())
         os.replace(tmp, self.config_path)
+
+    def protect(self) -> None:
+        """Take the other accounts' access to the config and the database (passwords, tokens of
+        the paired servers) away. Files made by older versions were readable by everyone."""
+        if os.name != "posix":
+            return
+        db = str(self.db_path)
+        for path in (self.config_path, self.db_path, Path(db + "-wal"), Path(db + "-shm")):
+            try:
+                if path.stat().st_mode & 0o077:
+                    path.chmod(0o600)
+            except OSError:
+                pass     # not there, or not ours
 
     def render(self) -> str:
         def s(v: str) -> str:
@@ -307,6 +329,9 @@ batch_mb = {self.transfers.batch_mb}
 min_free_mb = {self.transfers.min_free_mb}
 # Transient failures before an item is marked failed.
 max_attempts = {self.transfers.max_attempts}
+# Limit for files pulled from other servers, in KiB per second (0 = no limit), e.g. 5120 for
+# 5 MiB/s. Copies between drives of this machine are not limited.
+bandwidth_kib = {self.transfers.bandwidth_kib}
 
 [database]
 # The database file keeps the room left by deleted rows for reuse. Every vacuum_hours hours, if
@@ -318,6 +343,9 @@ min_free_percent = {self.database.min_free_percent}
 # first scan of a database bigger than the cache is much faster with more (reifs db speed shows
 # what your disk does).
 cache_mb = {self.database.cache_mb}
+# Finished jobs, settled decisions and records of scans are deleted after this many days.
+# 0 = keep them for ever.
+history_days = {self.database.history_days}
 
 [replication]
 # Good copies every file should have, on different nodes.

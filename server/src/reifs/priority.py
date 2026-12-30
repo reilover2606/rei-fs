@@ -134,11 +134,13 @@ def due_classes(conn: sqlite3.Connection, cfg: Config, node_id: str,
     return due
 
 
-def record_scan(conn: sqlite3.Connection, node_id: str, classes, when: float) -> None:
+def record_scan(conn: sqlite3.Connection, node_id: str, classes, when: float,
+                scan_id: int | None = None) -> None:
     conn.executemany(
-        "INSERT INTO scan_state(node_id, priority, scanned) VALUES (?, ?, ?)"
-        " ON CONFLICT(node_id, priority) DO UPDATE SET scanned = excluded.scanned",
-        [(node_id, p, when) for p in classes])
+        "INSERT INTO scan_state(node_id, priority, scanned, scan_id) VALUES (?, ?, ?, ?)"
+        " ON CONFLICT(node_id, priority) DO UPDATE SET scanned = excluded.scanned,"
+        " scan_id = excluded.scan_id",
+        [(node_id, p, when, scan_id) for p in classes])
 
 
 class Schedule:

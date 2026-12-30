@@ -6,7 +6,7 @@ from collections import namedtuple
 
 import pytest
 
-from reifs import db, decisions, jobs, queries, runner, tags, transfer
+from reifs import db, decisions, index, jobs, queries, runner, tags, transfer
 from reifs.locking import LockError, ServerLock
 
 from conftest import write
@@ -252,10 +252,10 @@ def test_wanted_restore(two):
     (two.ssd / "docs" / "a.txt").unlink()
     two.scan()
     [d] = two.decisions("missing")
-    decisions.resolve(two.conn, d["id"], "restore")
-    rep = jobs.approve_wanted(two.conn, None)
-    assert rep.items == 1
-    assert run(two)[rep.job_id].done == 1
+    decisions.resolve(two.conn, d["id"], "restore")          # the choice is the approval
+    assert jobs.approve_wanted(two.conn, None).job_id is None
+    [rep] = run(two).values()
+    assert rep.done == 1
     assert (two.ssd / "docs" / "a.txt").read_text() == "alpha"
     assert two.conn.execute("SELECT status FROM wanted").fetchone()[0] == "done"
 
@@ -313,8 +313,10 @@ def test_reject_wanted(two):
     run(two)
     (two.ssd / "docs" / "a.txt").unlink()
     two.scan()
-    [d] = two.decisions("missing")
-    decisions.resolve(two.conn, d["id"], "restore")
+    with db.transaction(two.conn):
+        index.add_wanted(two.conn, "copy", index.file_id(two.conn, "/docs/a.txt"), None,
+                         two.conn.execute("SELECT id FROM nodes WHERE name = 'ssd'").fetchone()[0],
+                         "replicate")
     assert jobs.reject_wanted(two.conn, None) == 1
     assert jobs.approve_wanted(two.conn, None).job_id is None
 

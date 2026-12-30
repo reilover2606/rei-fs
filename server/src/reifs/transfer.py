@@ -103,6 +103,8 @@ def build_command(cfg: Config, src_root: Path | None, dst_root: Path, list_file:
         "--from0",
         f"--files-from={rsync_path(list_file, style)}",
         "--info=progress2",
+        *(["--bwlimit=%d" % cfg.transfers.bandwidth_kib]
+          if remote is not None and cfg.transfers.bandwidth_kib > 0 else []),
         *daemon_opts,
         *cfg.rsync.extra_args,
         source,
@@ -146,6 +148,44 @@ def ssh_command(cfg: Config, remote) -> str:
     return (f'{cfg.ssh.command} -p {int(remote.port)} -i "{key}" -o BatchMode=yes'
             f' -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new'
             f' -o UserKnownHostsFile="{known}" -o ConnectTimeout=20')
+
+
+def flush_to_disk(dst_root: Path, files: list[Path]) -> None:
+    """Have the system write what was just copied to the disk. Until then a power cut can lose
+    files that we would already count as good copies (or have marked the source of a move for
+    deletion). One call for the whole file system where there is one (Linux): syncing thousands
+    of small files one by one would take far longer. Raises OSError if the disk refuses."""
+    if sys.platform == "linux":
+        try:
+            import ctypes
+
+            syncfs = ctypes.CDLL(None, use_errno=True).syncfs
+        except (ImportError, OSError, AttributeError):
+            syncfs = None
+        if syncfs is not None:
+            fd = os.open(dst_root, os.O_RDONLY)
+            try:
+                if syncfs(fd) != 0:
+                    err = ctypes.get_errno()
+                    raise OSError(err, os.strerror(err))
+            finally:
+                os.close(fd)
+            return
+    for path in files:
+        inside = path.rglob("*") if path.is_dir() else (path,)
+        for p in inside:
+            if not p.is_file() or p.is_symlink():
+                continue
+            # Windows wants write access for this; a read-only file is left to the system.
+            try:
+                fd = os.open(p, (os.O_RDWR if os.name == "nt" else os.O_RDONLY)
+                             | getattr(os, "O_BINARY", 0))
+            except PermissionError:
+                continue
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
 
 
 # rsync processes running now, so that a forced shutdown can kill them.

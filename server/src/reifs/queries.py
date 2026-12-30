@@ -288,12 +288,15 @@ def _filters(tag: str | None, node: str | None, issues_only: bool, under: bool,
         # An ASCII literal is looked for in the lower-cased path (SQLite's lower() is ASCII
         # only), and every path with a non-ASCII character stays a candidate whatever the
         # literal: its case folding may differ (the Kelvin sign is a k, a long s is an s).
+        # A pattern without "/" is about the name alone: that column is looked at without putting
+        # the path of every file together first.
         literal = _longest_literal(pattern)
+        column = "f.vpath" if "/" in pattern else "f.name"
         if literal and literal.isascii():
-            where.append("(instr(lower(f.vpath), ?) > 0 OR f.vpath GLOB '*[^ -~]*')")
+            where.append(f"(instr(lower({column}), ?) > 0 OR {column} GLOB '*[^ -~]*')")
             args.append(literal)
         elif literal:
-            where.append("f.vpath GLOB '*[^ -~]*'")
+            where.append(f"{column} GLOB '*[^ -~]*'")
     if where:
         q += " WHERE " + " AND ".join(where)
     return q, args

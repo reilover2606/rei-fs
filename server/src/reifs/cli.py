@@ -1141,6 +1141,10 @@ def cmd_status(args) -> None:
     print(f"  non-portable:     {s.non_portable}")
     print(f"  open decisions:   {s.open_decisions}")
     print(f"  wanted jobs:      {s.open_wanted}")
+    if s.under_replicated and not s.open_wanted and not conn.execute(
+            "SELECT 1 FROM jobs WHERE status IN ('pending', 'running', 'waiting') LIMIT 1").fetchone():
+        print(f"  warning: {s.under_replicated} file(s) are below their goal and no copy is planned "
+              "('reifs replication plan')")
     if not cfg.server.password_hash:
         print("  warning: no admin password set ('reifs passwd')")
 

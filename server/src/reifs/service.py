@@ -20,7 +20,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 
-from . import (archives, db, opaque, index, peers, priority, relay, replication, runner, scanner,
+from . import (archives, db, history, opaque, index, peers, priority, relay, replication, runner, scanner,
                schedules, sync, synchronous)
 from .config import Config
 from .control import Stopped
@@ -41,7 +41,10 @@ FOLLOWUP_SECONDS = 15   # directories packed everywhere: copy the archive, remov
 SYNC_CHECK_SECONDS = 3   # synchronous files: look at the change log this often
 PLAN_SECONDS = 600     # replication planning, at least this often
 PLAN_CHECK_SECONDS = 60  # ...and when the log changed (local or peer facts)
-RETRY_SECONDS = 5      # while a paired server is unreachable
+RETRY_SECONDS = 5      # after a paired server did not answer; doubled every time, up to
+MAX_RETRY_SECONDS = 60  # this (it is asked at once when it is heard of)
+ROUND_WAIT = 2.0       # how long a round waits for the servers it syncs with
+HISTORY_SECONDS = 6 * 3600     # how often old records are deleted
 TICK_SECONDS = 2       # how often the pairing state is checked for changes
 
 
@@ -173,6 +176,7 @@ class Worker:
         last_relay = never
         last_schedules = never
         last_housekeeping = never
+        last_history = never
         last_plan = never
         last_plan_check = never
         last_sync_check = never
@@ -215,6 +219,12 @@ class Worker:
                     if now - last_housekeeping >= HOUSEKEEPING_SECONDS:
                         last_housekeeping = now
                         relay.cleanup(conn, self.cfg)   # staged files nobody collected
+                    if now - last_history >= HISTORY_SECONDS:
+                        last_history = now
+                        n = history.prune(conn, self.cfg.database.history_days,
+                                          self.shutdown.is_set)
+                        if n:
+                            log.info("deleted %d old records of scans, jobs and decisions", n)
                     if live and now - last_sync_check >= SYNC_CHECK_SECONDS:
                         last_sync_check = now
                         seq = conn.execute("SELECT MAX(seq) FROM changes").fetchone()[0]
@@ -418,6 +428,12 @@ class Syncer:
         self._flags_lock = threading.Lock()
         self._daemon_dirty = True
         self._poke_peers = False
+        # Per paired server: when to sync with it next, how often in a row it did not answer,
+        # and the thread syncing with it now. One that is asleep delays nobody else.
+        self._next: dict[str, float] = {}
+        self._failures: dict[str, int] = {}
+        self._busy: dict[str, threading.Thread] = {}
+        self._poke_later: set[str] = set()     # was busy when it should have been poked
         self.thread = threading.Thread(target=self._main, name="reifs-sync", daemon=True)
 
     def start(self) -> None:
@@ -426,10 +442,19 @@ class Syncer:
     def close(self, timeout: float = 15) -> None:
         self.shutdown.set()
         self.wake.set()
+        end = time.monotonic() + timeout
         self.thread.join(timeout)
+        for t in list(self._busy.values()):       # they stop after the request they are in
+            t.join(max(0.0, min(2.0, end - time.monotonic())))
         self.daemon.stop()
 
-    def request_sync(self) -> None:
+    def request_sync(self, peer: str | None = None) -> None:
+        """Sync now, also with servers that did not answer lately (or only with those that
+        did and ``peer``, which has just been heard of)."""
+        if peer is None:
+            self._failures.clear()
+        else:
+            self._failures.pop(peer, None)
         self.wake.set()
 
     def request_daemon_update(self) -> None:
@@ -501,31 +526,78 @@ class Syncer:
             self.daemon.ensure()  # restart it if it died
         now = time.monotonic()
         if poke or self.wake.is_set() or now >= state["next_sync"]:
+            asked = poke or self.wake.is_set() or state["next_sync"] == 0.0
             self.wake.clear()
-            self.sync_all(conn, poke)
-            offline = conn.execute("SELECT 1 FROM servers WHERE paired = 1"
-                                   " AND online = 0 LIMIT 1").fetchone()
-            state["next_sync"] = time.monotonic() + (
-                1.0 if CATCHING_UP else RETRY_SECONDS if offline else SYNC_SECONDS)
+            self.sync_all(conn, poke, due_only=not asked, retry=False, wait=ROUND_WAIT)
+            ids = [p["id"] for p in peers.paired_peers(conn)]
+            state["next_sync"] = min([self._next.get(i, 0.1) for i in ids if i not in self._busy],
+                                     default=time.monotonic() + TICK_SECONDS)
         self.wake.wait(TICK_SECONDS)
 
-    def sync_all(self, conn, poke: bool = False) -> int:
-        total = 0
+    def sync_all(self, conn, poke: bool = False, due_only: bool = False, retry: bool = True,
+                 wait: float | None = None) -> int:
+        """Sync with every paired server, each in a thread of its own. Returns the entries
+        applied by those that finished within ``wait`` seconds (None: all of them); the others
+        go on by themselves. ``due_only``: just the ones whose turn it is; ``retry``: also the
+        ones that did not answer lately and are being left alone for a moment."""
+        now = time.monotonic()
+        results: dict[str, int] = {}
+        started = []
         for peer in peers.paired_peers(conn):
+            pid = peer["id"]
             if self.shutdown.is_set():
                 break
-            total += sync_peer(conn, peer["id"], poke)
-        if total:
-            # News learned from one peer: let the others pull it from us now.
-            self.request_poke()
-        return total
+            if pid in self._busy:
+                if poke:
+                    self._poke_later.add(pid)
+                continue
+            waiting = now < self._next.get(pid, 0.0)
+            if waiting and (due_only or (not retry and self._failures.get(pid))):
+                continue
+            t = threading.Thread(target=self._sync_one, name=f"reifs-sync-{peer['name']}",
+                                 args=(pid, poke or pid in self._poke_later, results), daemon=True)
+            self._poke_later.discard(pid)
+            self._busy[pid] = t
+            started.append(t)
+            t.start()
+        end = None if wait is None else now + wait
+        for t in started:
+            t.join(None if end is None else max(0.0, end - time.monotonic()))
+        return sum(results.values())
+
+    def _sync_one(self, pid: str, poke: bool, results: dict[str, int]) -> None:
+        db.set_label("syncing with paired servers")
+        online, n = False, 0
+        try:
+            conn = db.open_existing(self.cfg.db_path)
+            try:
+                n = results[pid] = sync_peer(conn, pid, poke, self.shutdown.is_set)
+                row = conn.execute("SELECT online FROM servers WHERE id = ?", (pid,)).fetchone()
+                online = bool(row and row[0])
+            finally:
+                conn.close()
+        except Exception as e:  # noqa: BLE001 - tried again in the next round
+            log.warning("syncing with a paired server failed: %s", e, exc_info=not isinstance(
+                e, (sqlite3.OperationalError, peers.PeerError)))
+        finally:
+            if online:
+                self._failures.pop(pid, None)
+                delay = 1.0 if pid in CATCHING_UP else SYNC_SECONDS
+            else:
+                failures = self._failures[pid] = self._failures.get(pid, 0) + 1
+                delay = min(RETRY_SECONDS * 2 ** min(failures - 1, 10), MAX_RETRY_SECONDS)
+            self._next[pid] = time.monotonic() + delay
+            self._busy.pop(pid, None)
+            if n or pid in self._poke_later:
+                # News learned from one peer: let the others pull it from us now.
+                self.request_poke()
 
 
 SYNC_SLICE_SECONDS = 20     # at most this long per peer per round: the others get their turn
 CATCHING_UP: set[str] = set()   # peers whose log is not fully pulled yet
 
 
-def sync_peer(conn, server_id: str, poke: bool = False) -> int:
+def sync_peer(conn, server_id: str, poke: bool = False, stop=None) -> int:
     """Pull a peer's changes and deliver our outbox to it. Returns entries applied.
 
     The peer counts as reachable from its first answer, not from the end of the pull
@@ -557,7 +629,7 @@ def sync_peer(conn, server_id: str, poke: bool = False) -> int:
                 CATCHING_UP.discard(server_id)
                 break
             CATCHING_UP.add(server_id)
-            if time.monotonic() - started > SYNC_SLICE_SECONDS:
+            if time.monotonic() - started > SYNC_SLICE_SECONDS or (stop is not None and stop()):
                 break   # the rest in the next round
         deliver_outbox(conn, server_id, client)
         try:  # what the peer offers (SSH access, its public key)
@@ -573,6 +645,8 @@ def sync_peer(conn, server_id: str, poke: bool = False) -> int:
         except peers.PeerError as e:
             if e.status != 404:  # older peers do not have it
                 raise
+        if server_id not in CATCHING_UP:
+            _compare_once(conn, server_id, client)
         with db.transaction(conn):
             conn.execute("UPDATE servers SET online = 1, last_sync = ?, last_error = NULL"
                          " WHERE id = ?", (db.now(), server_id))
@@ -582,6 +656,25 @@ def sync_peer(conn, server_id: str, poke: bool = False) -> int:
             conn.execute("UPDATE servers SET online = 0, last_error = ?, sync_note = NULL"
                          " WHERE id = ?", (str(e), server_id))
     return applied
+
+
+def _compare_once(conn, server_id: str, client: "peers.PeerClient") -> None:
+    """Compare our list of the copies on the peer's nodes with its own, once: older versions
+    could lose removals (see sync.compare_inventory). A peer that is still an older version
+    cannot answer; it is asked again after it was upgraded."""
+    key = f"compared:{server_id}"
+    if db.get_meta(conn, key):
+        return
+    try:
+        dropped, asked = sync.compare_inventory(conn, server_id, client)
+    except peers.PeerError as e:
+        if e.status == 404:
+            return
+        raise
+    db.set_meta_tx(conn, key, "1")
+    if dropped or asked:
+        log.info("compared the copies on the nodes of %s: %d that are gone forgotten,"
+                 " %d unknown ones asked for", server_id, dropped, asked)
 
 
 def deliver_outbox(conn, server_id: str, client: "peers.PeerClient") -> None:

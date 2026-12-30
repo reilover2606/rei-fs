@@ -81,8 +81,7 @@ def progress_vector(conn: sqlite3.Connection) -> dict[str, int]:
     """What we hold of each origin's log (including our own entries)."""
     have = {r[0]: r[1] for r in conn.execute("SELECT origin_id, last_seq FROM origin_progress")}
     me = index.self_id(conn)
-    have[me] = conn.execute("SELECT IFNULL(MAX(origin_seq), 0) FROM changes WHERE origin_id = ?",
-                            (me,)).fetchone()[0]
+    have[me] = index.last_origin_seq(conn)
     return have
 
 
@@ -151,6 +150,86 @@ def _apply_chunk(conn: sqlite3.Connection, entries: list[dict]) -> int:
             if conn.execute("SELECT 1 FROM files WHERE id = ?", (fid,)).fetchone():
                 index.evaluate_divergence(conn, fid)
     return applied
+
+
+# --- comparing the whole list of copies ----------------------------------------------
+#
+# Servers older than schema 24 could reuse the number of a deleted log entry, and their peers
+# never saw the new one: a removed copy stayed listed (and counted) elsewhere. Once per peer
+# the two lists are compared, by the hash of the path, in pages in the order of that hash.
+
+INVENTORY_PAGE = 5000
+_LOWEST, _HIGHEST = -(1 << 63), (1 << 63) - 1
+
+
+def inventory(conn: sqlite3.Connection, owner: str, start: int, limit: int = INVENTORY_PAGE
+              ) -> tuple[list[tuple[int, str]], int]:
+    """``([(path hash, node id)], last hash covered)`` of the copies on the nodes of ``owner``,
+    from the hash ``start``. Everything up to the last hash covered is in the list."""
+    rows = [(r[0], r[1]) for r in conn.execute(
+        "SELECT f.vhash, c.node_id FROM files f CROSS JOIN copies c ON c.file_id = f.id"
+        " AND c.node_id IN (SELECT id FROM nodes WHERE owner_id = ?)"
+        " WHERE f.vhash >= ? ORDER BY f.vhash LIMIT ?", (owner, start, limit))]
+    if len(rows) < limit:
+        return rows, _HIGHEST
+    last = rows[-1][0]
+    whole = [r for r in rows if r[0] != last]
+    if whole:                    # the last hash may go on after the page
+        return whole, last - 1
+    return inventory(conn, owner, start, limit * 2)
+
+
+def relog(conn: sqlite3.Connection, items: list) -> int:
+    """Announce again copies on our nodes that a peer says it does not know."""
+    mine, n = index.owned_node_ids(conn), 0
+    with db.transaction(conn, "announcing copies again"):
+        for vhash, node_id in items:
+            if node_id not in mine:
+                continue
+            for fid, state in conn.execute(
+                    "SELECT c.file_id, c.state FROM files f JOIN copies c ON c.file_id = f.id"
+                    " AND c.node_id = ? WHERE f.vhash = ?", (node_id, int(vhash))).fetchall():
+                index.append_change(conn, "copy", {}, ref=(fid, node_id))
+                n += 1
+    return n
+
+
+def compare_inventory(conn: sqlite3.Connection, peer_id: str, client) -> tuple[int, int]:
+    """Make our list of the copies on a peer's nodes agree with its own. Returns (copies
+    forgotten, copies asked for again)."""
+    start, dropped, asked = _LOWEST, 0, 0
+    while True:
+        # Ours is read first: what is in it and not in the answer is gone, never "not yet there".
+        ours, our_end = inventory(conn, peer_id, start)
+        data = client.request("GET", f"/api/peer/inventory?start={start}")
+        theirs, their_end = data["copies"], int(data["end"])
+        end = min(our_end, their_end)
+        known = {(h, n) for h, n in ours if h <= end}
+        real = {(int(h), n) for h, n in theirs if int(h) <= end}
+        gone, lacking = known - real, sorted(real - known)
+        if gone:
+            with db.transaction(conn, "forgetting copies a peer no longer has"):
+                for vhash, node_id in gone:
+                    if index.owner_of(conn, node_id) != peer_id:
+                        continue
+                    for (fid,) in conn.execute("SELECT id FROM files WHERE vhash = ?",
+                                               (vhash,)).fetchall():
+                        cur = conn.execute("DELETE FROM copies WHERE file_id = ? AND node_id = ?",
+                                           (fid, node_id))
+                        if cur.rowcount:
+                            dropped += 1
+                            conn.execute("DELETE FROM collection_stats WHERE file_id = ?"
+                                         " AND node_id = ?", (fid, node_id))
+                            conn.execute("DELETE FROM changes WHERE ref_node = ? AND ref_file = ?",
+                                         (node_id, fid))
+                            if not index.drop_file_if_orphan(conn, fid):
+                                index.evaluate_divergence(conn, fid)
+        if lacking:
+            client.request("POST", "/api/peer/relog", {"copies": lacking})
+            asked += len(lacking)
+        if end >= _HIGHEST:
+            return dropped, asked
+        start = end + 1
 
 
 # --- per kind ---------------------------------------------------------------------

@@ -19,6 +19,7 @@ from __future__ import annotations
 import fnmatch
 import json
 import os
+import re
 import sqlite3
 import logging
 import time
@@ -31,6 +32,7 @@ from typing import Callable, Iterator
 from . import archives, collections_, db, fsops, index, opaque, paths, priority
 from .config import Config, ScanSection
 from .control import Stopped, StopFn, check
+from .decisions import close_empty_groups
 from .hashing import hash_file
 from .nodes import MARKER_DIR, NodeError, marker_path, read_marker
 
@@ -63,6 +65,13 @@ def reserved_dirs(conn: sqlite3.Connection, cfg: Config, node_id: str) -> tuple[
     return ("/" + name, *packed)
 
 
+def _any_of(patterns: list[str]):
+    """A function matching any of the glob patterns (None: there are none)."""
+    if not patterns:
+        return None
+    return re.compile("|".join(f"(?:{fnmatch.translate(p)})" for p in patterns)).match
+
+
 class Ignorer:
     def __init__(self, scan: ScanSection, reserved: tuple[str, ...] = (),
                  opaque_dirs: tuple[str, ...] = ()):
@@ -71,17 +80,18 @@ class Ignorer:
         self.hidden_dirs = scan.ignore_hidden_dirs
         self.name_patterns = [p.casefold() for p in scan.ignore if "/" not in p]
         self.path_patterns = [p.casefold() for p in scan.ignore if "/" in p]
+        # One expression for all of them: this is asked for every file of every scan.
+        self._names = _any_of(self.name_patterns)
+        self._paths = _any_of(self.path_patterns)
 
     def ignored(self, name: str, vpath: str, is_dir: bool) -> bool:
         if is_dir and vpath in self.reserved:
             return True
         if is_dir and (name == MARKER_DIR or (self.hidden_dirs and name.startswith("."))):
             return True
-        n = name.casefold()
-        if any(fnmatch.fnmatchcase(n, p) for p in self.name_patterns):
+        if self._names is not None and self._names(name.casefold()):
             return True
-        v = vpath.casefold()
-        return any(fnmatch.fnmatchcase(v, p) for p in self.path_patterns)
+        return self._paths is not None and self._paths(vpath.casefold()) is not None
 
     def covers(self, vpath: str) -> bool:
         """Would a file at vpath (or one of its directories) be ignored?"""
@@ -413,7 +423,10 @@ def scan_node(
     # Done in pieces, each its own short transaction (thousands of files can go at once: a
     # packed directory, a deleted folder).
     prune = _reconcile_vanished(conn, node, existing, vanished, to_forget, stats, touched,
-                                root, cfg.scan.group_decisions_min)
+                                root, cfg.scan.group_decisions_min,
+                                since=_last_scan_of(conn, node, classes))
+    if classes is not None and stats.added:
+        _match_missing(conn, node_id, scan_id, classes, stats)
     # Looking at the versions of every file the scan touched (all of them, on a first scan) is
     # done a few hundred at a time: it is the long part, and the lock must not be held for it.
     pending = sorted(touched)
@@ -430,7 +443,7 @@ def scan_node(
             (db.now(), scan_id, db.now(), node_id),
         )
         priority.record_scan(conn, node_id, priority.CLASSES if classes is None else classes,
-                             started_at)
+                             started_at, scan_id)
     for vdir in sorted(prune, key=lambda p: -p.count("/")):
         stats.pruned_dirs += fsops.prune(root, vdir)   # filesystem only, no lock held
     finish("complete")
@@ -541,8 +554,50 @@ def _find_vanished(root, existing, seen, walker, ignorer) -> tuple[list[str], li
     return vanished, to_forget
 
 
+def _last_scan_of(conn, node, classes: set[int] | None) -> int:
+    """The last scan that looked at all of ``classes`` on the node. Automatic scans look at one
+    class at a time, so a file moved from a class to another shows up in one scan and
+    vanishes in a later one: what appeared since THIS scan may be what it became."""
+    ids = {r[0]: r[1] for r in conn.execute(
+        "SELECT priority, scan_id FROM scan_state WHERE node_id = ?", (node["id"],))}
+    known = [ids[c] for c in (priority.CLASSES if classes is None else classes) if ids.get(c)]
+    return min(known, default=node["last_scan_id"] or 0)
+
+
+def _match_missing(conn, node_id: str, scan_id: int, classes: set[int], stats) -> None:
+    """The other order: the file already vanished from the class scanned before, and its new
+    place has only been seen now. The open "missing" decision becomes a rename."""
+    before = conn.execute(
+        f"SELECT MIN(scanned) FROM scan_state WHERE node_id = ? AND priority IN"
+        f" ({','.join('?' * len(classes))})", (node_id, *classes)).fetchone()[0]
+    if before is None:
+        return            # the first look at these directories: nothing says the file is new
+    gone: dict[tuple[str, int], _Candidates] = {}
+    for r in conn.execute(
+            "SELECT f.vpath, c.file_id, c.hash, c.size FROM decisions d"
+            " JOIN copies c ON c.file_id = d.file_id AND c.node_id = d.node_id AND c.state = 'missing'"
+            " JOIN vfiles f ON f.id = c.file_id WHERE d.kind = 'missing' AND d.status = 'open'"
+            " AND d.node_id = ? AND d.created > ?", (node_id, int(before * 1_000_000))):
+        gone.setdefault((r["hash"], r["size"]), _Candidates()).add(r["vpath"], r["file_id"])
+    if not gone:
+        return
+    with db.transaction(conn, "scan: matching moved files"):
+        for r in conn.execute(
+                "SELECT f.vpath, c.file_id, c.hash, c.size FROM copies c JOIN vfiles f"
+                " ON f.id = c.file_id WHERE c.node_id = ? AND c.first_scan = ?"
+                " AND c.state = 'present'", (node_id, scan_id)).fetchall():
+            candidates = gone.get((r["hash"], r["size"]))
+            old = candidates.take(paths.basename(r["vpath"]), r["size"]) if candidates else None
+            if old is not None:
+                _handle_rename(conn, node_id, old[1], old[0], r["file_id"], r["vpath"],
+                               ask=priority.sync_root(conn, r["vpath"]) is None)
+                stats.renamed += 1
+        close_empty_groups(conn)
+
+
 def _reconcile_vanished(conn, node, existing, vanished, to_forget, stats, touched,
-                        root: Path | None = None, group_min: int = 0) -> set[str]:
+                        root: Path | None = None, group_min: int = 0,
+                        since: int | None = None) -> set[str]:
     """Update the index for vanished copies (inside a transaction, database
     work only). Returns the virtual directories to prune afterwards."""
     node_id = node["id"]
@@ -560,7 +615,7 @@ def _reconcile_vanished(conn, node, existing, vanished, to_forget, stats, touche
     for r in () if not vanished else conn.execute(
         "SELECT f.vpath, c.file_id, c.hash, c.size FROM copies c JOIN vfiles f"
         " ON f.id = c.file_id WHERE c.node_id = ? AND c.first_scan > ? AND c.state = 'present'",
-        (node_id, node["last_scan_id"] or 0),
+        (node_id, since if since is not None else node["last_scan_id"] or 0),
     ):
         pool.setdefault((r["hash"], r["size"]), _Candidates()).add(r["vpath"], r["file_id"])
 
@@ -598,13 +653,17 @@ class _Candidates:
         self.order.append(c)
         self.by_name.setdefault(paths.basename(vpath), deque()).append(c)
 
-    def take(self, name: str) -> tuple[str, int] | None:
+    def take(self, name: str, size: int = 1) -> tuple[str, int] | None:
+        """The match for a file called ``name``. Empty files all have the same content, which
+        says nothing: only one of the same name is a match for them."""
         same = self.by_name.get(name)
         while same:
             c = same.popleft()
             if c not in self.used:
                 self.used.add(c)
                 return c
+        if not size:
+            return None
         while self.next < len(self.order):
             c = self.order[self.next]
             self.next += 1
@@ -629,7 +688,7 @@ def _reconcile_one(conn, node_id: str, row, vpath: str, pool, stats, touched, pr
     # it pleases, which is nothing to ask about.
     synchronous = priority.sync_root(conn, vpath) is not None
     candidates = pool.get((row["hash"], row["size"]))
-    pick = candidates.take(paths.basename(vpath)) if candidates else None
+    pick = candidates.take(paths.basename(vpath), row["size"]) if candidates else None
     if pick is not None:
         rid = _handle_rename(conn, node_id, fid, vpath, pick[1], pick[0], ask=not synchronous)
         if rid is not None:

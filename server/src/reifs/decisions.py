@@ -209,8 +209,28 @@ def _member_choice(conn, member: sqlite3.Row, option: str) -> str | None:
     return None
 
 
+RESTORE = "restore"
+
+
 def resolve(conn: sqlite3.Connection, decision_id: int, option: str) -> str:
-    """Apply an option. Returns a short human-readable summary."""
+    """Apply an option. Returns a short human-readable summary.
+
+    Choosing "restore" IS the approval: its copies become a job at once (the ones that
+    somebody rejected or that wait since an older version are left alone)."""
+    before = conn.execute("SELECT IFNULL(MAX(id), 0) FROM wanted").fetchone()[0]
+    summary = _resolve(conn, decision_id, option)
+    if option == "restore":
+        ids = [r[0] for r in conn.execute(
+            "SELECT id FROM wanted WHERE id > ? AND reason = ? AND status = 'open'",
+            (before, RESTORE))]
+        if ids:
+            rep = jobs.approve_wanted(conn, ids, "restore")
+            if rep.job_id is not None:
+                summary += f" (job #{rep.job_id})"
+    return summary
+
+
+def _resolve(conn: sqlite3.Connection, decision_id: int, option: str) -> str:
     head = _row(conn, decision_id)
     if head["kind"] == "group":
         if head["status"] != "open":
@@ -244,8 +264,8 @@ def _apply_missing(conn, row, data, option) -> str:
             key=lambda o: -o["online"],
         ) or others
         index.forget_copy(conn, fid, node_id)
-        index.add_wanted(conn, "copy", fid, source[0]["node_id"], node_id, "restore")
-        return "queued a copy back to the node"
+        index.add_wanted(conn, "copy", fid, source[0]["node_id"], node_id, RESTORE)
+        return "copying it back to the node"
     index.forget_copy(conn, fid, node_id)
     if option == "delete":
         others = [r[0] for r in conn.execute(

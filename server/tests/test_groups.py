@@ -42,7 +42,7 @@ def test_a_deleted_folder_is_one_decision(two):
     msg = decisions.resolve(two.conn, d.id, "restore")
     assert "13 decision(s) resolved" in msg
     assert top(two) == []
-    wanted = two.conn.execute("SELECT op, dst_node FROM wanted WHERE status = 'open'").fetchall()
+    wanted = two.conn.execute("SELECT op, dst_node FROM job_items WHERE state = 'pending'").fetchall()
     assert len(wanted) == 13 and {w["op"] for w in wanted} == {"copy"}
 
 

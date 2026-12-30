@@ -146,6 +146,20 @@ def self_id(conn: sqlite3.Connection) -> str:
     return db.get_meta(conn, "server_id") or ""
 
 
+def last_origin_seq(conn: sqlite3.Connection) -> int:
+    """The highest number given to an entry of our own (it may be deleted by now)."""
+    return int(db.get_meta(conn, "origin_seq") or 0)
+
+
+def _next_origin_seq(conn: sqlite3.Connection) -> int:
+    """A number never used before: peers skip an entry whose number they have already seen, so
+    the number of a deleted entry must not come back."""
+    if not conn.execute("UPDATE meta SET value = CAST(value AS INTEGER) + 1"
+                        " WHERE key = 'origin_seq'").rowcount:
+        conn.execute("INSERT INTO meta(key, value) VALUES ('origin_seq', '1')")
+    return last_origin_seq(conn)
+
+
 def append_change(conn: sqlite3.Connection, kind: str, data: dict,
                   origin_id: str | None = None, origin_seq: int | None = None,
                   ts: str | None = None, ref: tuple[int, str] | None = None) -> None:
@@ -158,9 +172,7 @@ def append_change(conn: sqlite3.Connection, kind: str, data: dict,
     """
     if origin_id is None:
         origin_id = self_id(conn)
-        origin_seq = conn.execute(
-            "SELECT IFNULL(MAX(origin_seq), 0) + 1 FROM changes WHERE origin_id = ?",
-            (origin_id,)).fetchone()[0]
+        origin_seq = _next_origin_seq(conn)
     if ref is not None:
         conn.execute("DELETE FROM changes WHERE ref_node = ? AND ref_file = ?", (ref[1], ref[0]))
         conn.execute(
@@ -467,19 +479,18 @@ def record_copy(conn: sqlite3.Connection, fid: int, node_id: str, size: int,
                 mtime_ns: int, hash_: str) -> None:
     """Record a copy observed outside a scan (after a transfer or rename).
 
-    ``first_scan`` is set to the node's last completed scan so the copy is
-    not mistaken for the target of a user rename by the next scan.
+    ``first_scan`` is 0 so the copy is not mistaken for the target of a user rename by the
+    next scan.
     """
-    row = conn.execute("SELECT last_scan_id FROM nodes WHERE id = ?", (node_id,)).fetchone()
     ts = db.now()
     conn.execute(
         "INSERT INTO copies(file_id, node_id, size, mtime_ns, hash_b, first_seen, first_scan,"
-        " hashed_at) VALUES (?, ?, ?, ?, hb(?), ?, ?, ?) ON CONFLICT(file_id, node_id) DO UPDATE"
+        " hashed_at) VALUES (?, ?, ?, ?, hb(?), ?, 0, ?) ON CONFLICT(file_id, node_id) DO UPDATE"
         " SET size = excluded.size, mtime_ns = excluded.mtime_ns, hash_b = excluded.hash_b,"
         " state = 'present', hashed_at = excluded.hashed_at,"
         " marked_delete = CASE WHEN copies.hash_b = excluded.hash_b THEN copies.marked_delete"
         " ELSE 0 END",
-        (fid, node_id, size, mtime_ns, hash_, ts, (row[0] if row else None) or 0, ts),
+        (fid, node_id, size, mtime_ns, hash_, ts, ts),
     )
     log_change(conn, node_id, vpath_of(conn, fid), "upsert", size, mtime_ns, hash_, fid=fid)
     obsolete_decisions(conn, fid, ("missing",), node_id)

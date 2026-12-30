@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
 import uuid
 from pathlib import Path
@@ -27,6 +28,7 @@ def init_server(home: Path, name: str, root: Path) -> Config:
     cfg.server.name = name
     cfg.storage.root = str(root)
     server_id = str(uuid.uuid4())
+    os.close(os.open(cfg.db_path, os.O_CREAT | os.O_WRONLY, 0o600))   # it holds secrets
     conn = db.create(cfg.db_path)
     try:
         with db.transaction(conn):
@@ -43,4 +45,5 @@ def init_server(home: Path, name: str, root: Path) -> Config:
 
 def open_server(home: Path) -> tuple[Config, sqlite3.Connection]:
     cfg = Config.load(home)
+    cfg.protect()
     return cfg, db.open_existing(cfg.db_path)

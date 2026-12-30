@@ -22,8 +22,11 @@ import http.client
 import json
 import re
 import secrets
+import select
 import sqlite3
 import ssl
+import threading
+import time
 from dataclasses import dataclass
 
 from . import __version__, db, index, tls
@@ -58,6 +61,66 @@ def join_address(host: str, port: int) -> str:
     return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
 
 
+def in_chunks(items: list, max_items: int, key=lambda x: x, max_bytes: int = 600_000):
+    """Split what goes into one request so that it stays below the size limit of a request
+    (api.MAX_BODY): names in other scripts take six bytes per character in JSON."""
+    chunk: list = []
+    size = 0
+    for item in items:
+        n = len(json.dumps(key(item))) + 2
+        if chunk and (len(chunk) >= max_items or size + n > max_bytes):
+            yield chunk
+            chunk, size = [], 0
+        chunk.append(item)
+        size += n
+    if chunk:
+        yield chunk
+
+
+# Connections kept open for the next request (a TLS handshake costs several round trips).
+# Only used while fresh: the server closes idle ones after two minutes.
+IDLE_SECONDS = 45.0
+MAX_IDLE = 4                 # per server
+CONNECT_SECONDS = 10.0       # a machine that is asleep does not answer: do not wait for long
+_idle: dict[tuple, list[tuple[float, http.client.HTTPSConnection]]] = {}
+_idle_lock = threading.Lock()
+
+
+def _take_idle(key: tuple) -> http.client.HTTPSConnection | None:
+    while True:
+        with _idle_lock:
+            kept = _idle.get(key)
+            if not kept:
+                return None
+            since, conn = kept.pop()
+        try:
+            # Something to read on an idle connection: the other side closed it.
+            if time.monotonic() - since < IDLE_SECONDS and conn.sock is not None \
+                    and not select.select([conn.sock], [], [], 0)[0]:
+                return conn
+        except (OSError, ValueError):
+            pass
+        conn.close()
+
+
+def _keep_idle(key: tuple, conn: http.client.HTTPSConnection) -> None:
+    now = time.monotonic()
+    drop = []
+    with _idle_lock:
+        for k, kept in list(_idle.items()):
+            drop += [c for t, c in kept if now - t >= IDLE_SECONDS]
+            _idle[k] = [(t, c) for t, c in kept if now - t < IDLE_SECONDS]
+            if not _idle[k]:
+                del _idle[k]
+        kept = _idle.setdefault(key, [])
+        if len(kept) < MAX_IDLE:
+            kept.append((now, conn))
+        else:
+            drop.append(conn)
+    for c in drop:
+        c.close()
+
+
 class PeerClient:
     """HTTPS JSON client that pins the server certificate fingerprint."""
 
@@ -70,14 +133,27 @@ class PeerClient:
         self.seen_fingerprint: str | None = None
 
     def request(self, method: str, path: str, body: dict | None = None) -> dict:
+        key = (self.host, self.port, self.fingerprint)
+        kept = _take_idle(key) if self.fingerprint else None
+        if kept is not None:
+            self.seen_fingerprint = self.fingerprint
+            try:
+                kept.sock.settimeout(self.timeout)
+                return self._exchange(kept, key, method, path, body)
+            except _Broken as e:
+                # Closed under us. Asking again is safe; doing something twice may not be.
+                if method != "GET":
+                    raise PeerError(str(e)) from None
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE  # identity = pinned fingerprint, checked below
         conn = http.client.HTTPSConnection(self.host, self.port, context=ctx,
-                                           timeout=self.timeout)
+                                           timeout=min(self.timeout, CONNECT_SECONDS))
+        done = False
         try:
             try:
                 conn.connect()
+                conn.sock.settimeout(self.timeout)
             except (OSError, ssl.SSLError) as e:
                 raise PeerError(f"cannot connect to {join_address(self.host, self.port)}: {e}")
             der = conn.sock.getpeercert(binary_form=True)
@@ -86,25 +162,46 @@ class PeerClient:
                 raise PeerError(
                     f"certificate of {join_address(self.host, self.port)} does not match the "
                     f"pinned fingerprint (got {self.seen_fingerprint})", 495)
-            headers = {"Content-Type": "application/json"}
-            if self.auth:
-                headers["Authorization"] = self.auth
-            payload = json.dumps(body).encode() if body is not None else None
+            done = True      # from here on _exchange closes or keeps it
+        finally:
+            if not done:
+                conn.close()
+        try:
+            return self._exchange(conn, key, method, path, body)
+        except _Broken as e:
+            raise PeerError(str(e)) from None
+
+    def _exchange(self, conn, key: tuple, method: str, path: str, body: dict | None) -> dict:
+        """One request on an open connection, which is then kept for the next one."""
+        headers = {"Content-Type": "application/json"}
+        if self.auth:
+            headers["Authorization"] = self.auth
+        payload = json.dumps(body).encode() if body is not None else None
+        keep = False
+        try:
             try:
                 conn.request(method, path, payload, headers)
                 resp = conn.getresponse()
                 raw = resp.read()
             except (OSError, http.client.HTTPException) as e:
-                raise PeerError(f"request to {join_address(self.host, self.port)} failed: {e}")
-            try:
-                data = json.loads(raw or b"{}")
-            except ValueError:
-                raise PeerError(f"invalid response from peer (HTTP {resp.status})", resp.status)
-            if resp.status >= 400:
-                raise PeerError(data.get("error", f"HTTP {resp.status}"), resp.status)
-            return data
+                raise _Broken(f"request to {join_address(self.host, self.port)} failed: {e}")
+            keep = bool(self.fingerprint) and not resp.will_close
         finally:
-            conn.close()
+            if keep:
+                _keep_idle(key, conn)
+            else:
+                conn.close()
+        try:
+            data = json.loads(raw or b"{}")
+        except ValueError:
+            raise PeerError(f"invalid response from peer (HTTP {resp.status})", resp.status)
+        if resp.status >= 400:
+            raise PeerError(data.get("error", f"HTTP {resp.status}"), resp.status)
+        return data
+
+
+class _Broken(Exception):
+    """The connection failed during a request."""
 
 
 # --- helpers ---------------------------------------------------------------------------

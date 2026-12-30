@@ -32,6 +32,7 @@ destination's owner runs transfers into its nodes).
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import time
 from collections import Counter
@@ -190,6 +191,51 @@ class _Planner:
         return best["id"], ""
 
 
+_REMOTE_JOB = re.compile(r"^job #(\d+) on ")
+
+
+def reopen_undone(conn: sqlite3.Connection) -> int:
+    """Approved proposals whose job ended without doing them (cancelled, failed, skipped) are
+    open again. They used to count as "on their way" for ever, and the file stayed below its
+    goal without anybody being told."""
+    undone: list[tuple[str, int]] = []
+    ours = {r[0]: r for r in conn.execute(
+        "SELECT w.id, i.job_id, i.state, i.message, MAX(i.id) FROM wanted w"
+        " JOIN job_items i ON i.wanted_id = w.id WHERE w.reason = ? AND w.status = 'approved'"
+        " GROUP BY w.id", (REASON,))}
+    for wid, (_, job, state, message, _) in ours.items():
+        if state in ("failed", "skipped", "cancelled"):
+            why = f"{state}: {message}" if message and message != state else state
+            undone.append((f"{jobs.NOT_DONE}job #{job} {why}"[:300], wid))
+    # The ones that became a job of another server: ask it how that ended.
+    remote: dict[tuple[str, int], list[int]] = {}
+    for w in conn.execute(
+            "SELECT w.id, w.message, n.owner_id FROM wanted w JOIN nodes n ON n.id = w.dst_node"
+            " JOIN servers s ON s.id = n.owner_id AND s.paired = 1 AND s.online = 1"
+            " WHERE w.reason = ? AND w.status = 'approved'", (REASON,)):
+        m = _REMOTE_JOB.match(w["message"] or "")
+        if m and w["id"] not in ours:
+            remote.setdefault((w["owner_id"], int(m.group(1))), []).append(w["id"])
+    silent: set[str] = set()
+    for (owner, job), ids in remote.items():
+        if owner in silent:
+            continue
+        try:
+            status = peers.forward(conn, owner, "GET", f"/api/jobs/{job}", timeout=10).get("status")
+        except peers.PeerError as e:
+            if e.status not in (400, 404):      # 400/404: it does not know the job (any more)
+                silent.add(owner)
+                continue
+            status = "gone"
+        if status in ("cancelled", "failed", "gone"):
+            undone += [(f"{jobs.NOT_DONE}job #{job} on the other server: {status}", i) for i in ids]
+    for i in range(0, len(undone), 1000):
+        with db.transaction(conn, "reopening proposals"):
+            conn.executemany("UPDATE wanted SET status = 'open', message = ?"
+                             " WHERE id = ? AND status = 'approved'", undone[i:i + 1000])
+    return len(undone)
+
+
 def plan(conn: sqlite3.Connection, cfg: Config) -> PlanReport:
     """Propose the missing copies of the under-replicated files we are responsible for.
 
@@ -207,6 +253,7 @@ def plan(conn: sqlite3.Connection, cfg: Config) -> PlanReport:
     me = planner.me
     owners = {r["id"]: r["owner_id"] for r in conn.execute("SELECT id, owner_id FROM nodes")}
 
+    reopen_undone(conn)
     # Proposals that are no longer needed: the file reached its goal or the destination has it.
     active: dict[int, set[str]] = {}
     open_count, finished = 0, []
@@ -348,8 +395,7 @@ def approve(conn: sqlite3.Connection, ids: list[int] | None,
     for (owner, dst), group in remote.items():
         name = (conn.execute("SELECT name FROM servers WHERE id = ?", (owner,)).fetchone()
                 or [owner[:8]])[0]
-        for start in range(0, len(group), FORWARD_CHUNK):
-            chunk = group[start:start + FORWARD_CHUNK]
+        for chunk in peers.in_chunks(group, FORWARD_CHUNK, lambda w: w["vpath"]):
             try:
                 out = peers.forward(conn, owner, "POST", "/api/jobs",
                                     {"kind": "copy", "to": dst,
@@ -372,7 +418,11 @@ def cycle(conn: sqlite3.Connection, cfg: Config) -> tuple[PlanReport, ApproveRes
     report = plan(conn, cfg)
     approved = None
     if cfg.server.auto_replicate:
-        approved = approve(conn, None, reason=REASON)
+        # Not the ones that were approved before and cancelled or failed: those are for the user.
+        ids = [r[0] for r in conn.execute(
+            "SELECT id FROM wanted WHERE status = 'open' AND reason = ?"
+            " AND IFNULL(message, '') NOT LIKE ? ORDER BY id", (REASON, jobs.NOT_DONE + "%"))]
+        approved = approve(conn, ids, reason=REASON)
         report.auto_approved = approved.items + sum(n for _, _, n in approved.remote_jobs)
         db.set_meta_tx(conn, "last_plan", json.dumps(report.to_dict()))
     return report, approved

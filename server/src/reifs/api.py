@@ -7,6 +7,7 @@ errors are ``{"error": "..."}`` with a 4xx/5xx status.
 
 from __future__ import annotations
 
+import ipaddress
 import itertools
 import json
 import logging
@@ -38,6 +39,7 @@ log = logging.getLogger("reifs.api")
 TOKEN_TTL = 12 * 3600
 MAX_BODY = 1 << 20
 FIND_LIMIT = 1000
+MAX_LOGINS_WAITING = 5       # login attempts from one address that wait for their turn
 
 
 class ApiError(Exception):
@@ -175,6 +177,9 @@ class Api:
         self._requests_lock = threading.Lock()
         self.tokens: dict[str, float] = {}
         self.tokens_lock = threading.Lock()
+        self._logins: dict[str, list] = {}         # address -> [lock, attempts in progress]
+        self._logins_lock = threading.Lock()
+        self._login_checks = threading.BoundedSemaphore(4)
         self.server_id = ""
         self._tree_cache: dict[str, tuple] = {}
         self._tree_lock = threading.Lock()
@@ -261,6 +266,8 @@ class Api:
         r("POST", r"/api/peer/pair-confirm", self.peer_pair_confirm, "public")
         r("POST", r"/api/peer/pair-reject", self.peer_pair_reject, "public")
         r("GET", r"/api/peer/changes", self.peer_changes, "peer")
+        r("GET", r"/api/peer/inventory", self.peer_inventory, "peer")
+        r("POST", r"/api/peer/relog", self.peer_relog, "peer")
         r("GET", r"/api/peer/info", self.peer_info, "peer")
         r("GET", r"/api/peer/route", self.peer_route, "peer")
         r("POST", r"/api/peer/relay-request", self.peer_relay_request, "peer")
@@ -290,13 +297,39 @@ class Api:
             self.tokens[token] = now + TOKEN_TTL  # sliding expiry
         return True
 
-    def login(self, conn, q, body, **_):
+    def _check_password(self, password: str, stored: str, client_ip: str) -> None:
+        """One attempt at a time per address, each wrong one taking a second: many connections
+        at once must not guess faster than one. (Each check also takes 32 MB of memory.)"""
+        try:
+            ip = ipaddress.ip_address(client_ip.partition("%")[0])
+            if ip.version == 6:      # a single machine has a whole /64 to itself
+                ip = ip.ipv4_mapped or ipaddress.ip_network((ip, 64), strict=False)
+            who = str(ip)
+        except ValueError:
+            who = client_ip
+        with self._logins_lock:
+            entry = self._logins.setdefault(who, [threading.Lock(), 0])
+            if entry[1] >= MAX_LOGINS_WAITING:
+                raise ApiError(429, "too many login attempts at once; try again in a moment")
+            entry[1] += 1
+        try:
+            with entry[0]:
+                with self._login_checks:
+                    ok = auth.verify_password(password, stored)
+                if not ok:
+                    time.sleep(1.0)  # slow down guessing
+                    raise ApiError(401, "wrong password")
+        finally:
+            with self._logins_lock:
+                entry[1] -= 1
+                if not entry[1]:
+                    self._logins.pop(who, None)
+
+    def login(self, conn, q, body, client_ip="", **_):
         stored = self.cfg.server.password_hash
         if not stored:
             raise ApiError(403, "no admin password is set on this server (run 'reifs passwd')")
-        if not auth.verify_password(str(body.get("password", "")), stored):
-            time.sleep(1.0)  # slow down guessing
-            raise ApiError(401, "wrong password")
+        self._check_password(str(body.get("password", "")), stored, client_ip)
         token = secrets.token_urlsafe(32)
         with self.tokens_lock:
             now = time.time()
@@ -894,6 +927,7 @@ class Api:
         path = "/api/decisions" + (f"?limit={limit}" if limit else "")
         result = self._everywhere(conn, q, caller, path, "decisions", items)
         result["total"] = total
+        result["total_everywhere"] = total + result.pop("total_others", 0)
         return result
 
     def decision_members(self, conn, q, body, id, **_):
@@ -904,7 +938,7 @@ class Api:
 
     def resolve_decision(self, conn, q, body, id, **_):
         summary = decisions.resolve(conn, int(id), str(body.get("option", "")))
-        if self.worker and body.get("option") == "overwrite":
+        if self.worker and body.get("option") in ("overwrite", "restore"):
             self.worker.request_jobs()
         return {"ok": True, "summary": summary}
 
@@ -925,6 +959,7 @@ class Api:
                         "message": r["message"] or ""})
         result = self._everywhere(conn, q, caller, f"/api/wanted?limit={limit}", "wanted", out)
         result["total"] = total
+        result["total_everywhere"] = total + result.pop("total_others", 0)
         return result
 
     def act_wanted(self, conn, q, body, **_):
@@ -950,13 +985,23 @@ class Api:
         if q.get("all") != "1":
             sql += " AND status NOT IN ('done', 'cancelled')"
         sql += " ORDER BY id DESC LIMIT 200"
-        items = [job_json(conn, j) for j in conn.execute(sql).fetchall()]
+        items = [self._with_progress(job_json(conn, j)) for j in conn.execute(sql).fetchall()]
         path = "/api/jobs" + ("?all=1" if q.get("all") == "1" else "")
-        return self._everywhere(conn, q, caller, path, "jobs", items)
+        out = self._everywhere(conn, q, caller, path, "jobs", items)
+        out.pop("total_others", None)
+        return out
+
+    def _with_progress(self, job: dict) -> dict:
+        """The running job also says how far and how fast it is."""
+        if job["status"] == "running" and self.worker:
+            head, detail = f"job #{job['id']}: ", self.worker.activity()["detail"]
+            if detail.startswith(head):
+                job["progress"] = detail[len(head):]
+        return job
 
     def show_job(self, conn, q, body, id, **_):
         j = jobs.get_job(conn, int(id))
-        out = job_json(conn, j)
+        out = self._with_progress(job_json(conn, j))
         sql = ("SELECT i.*, s.name AS src, d.name AS dst FROM job_items i"
                " LEFT JOIN nodes s ON s.id = i.src_node JOIN nodes d ON d.id = i.dst_node"
                " WHERE i.job_id = ?")
@@ -1053,7 +1098,9 @@ class Api:
 
     def list_schedules(self, conn, q, body, caller=None, **_):
         items = schedules.listing(conn)
-        return self._everywhere(conn, q, caller, "/api/schedules", "schedules", items)
+        out = self._everywhere(conn, q, caller, "/api/schedules", "schedules", items)
+        out.pop("total_others", None)
+        return out
 
     def create_schedule(self, conn, q, body, **_):
         try:
@@ -1116,7 +1163,7 @@ class Api:
         out.update({"job_id": res.job_id, "items": res.items + sum(n for _, _, n in
                                                                    res.remote_jobs),
                     "remote_jobs": len(res.remote_jobs), "marked": res.marked,
-                    "errors": res.errors})
+                    "errors": res.errors, "queued": res.queued})
         return out
 
     def run_jobs(self, conn, q, body, **_):
@@ -1126,6 +1173,8 @@ class Api:
     def job_action(self, conn, q, body, id, action, **_):
         if action == "cancel":
             n = jobs.cancel_job(conn, int(id))
+            if self.worker:       # what is left half-copied goes with the next run
+                self.worker.request_jobs()
         else:
             n = jobs.retry_job(conn, int(id))
             if n and self.worker:
@@ -1226,17 +1275,22 @@ class Api:
         def fetch(target):
             sid, name, client = target
             try:
-                return sid, name, client.request("GET", path)[key]
+                data = client.request("GET", path)
+                return sid, name, (data[key], data.get("total"))
             except (peers.PeerError, KeyError) as e:
                 return sid, name, e
 
+        others = 0          # how many there are on the other servers (a list has a limit)
         for sid, name, result in self.pool.map(fetch, targets):
             if isinstance(result, Exception):
                 out["unreachable"].append(name)
                 continue
+            result, count = result
+            others += count if isinstance(count, int) else len(result)
             for item in result:
                 item["server"], item["server_name"] = sid, name
                 items.append(item)
+        out["total_others"] = others
         return out
 
     # --- pairing (client) ---------------------------------------------------------
@@ -1350,6 +1404,16 @@ class Api:
                                    min(int(q.get("limit", sync.BATCH)), sync.BATCH),
                                    exclude_origin=caller, have=have)
 
+    def peer_inventory(self, conn, q, body, **_):
+        copies, end = sync.inventory(conn, nodes.self_id(conn), int(q.get("start", 0)))
+        return {"copies": copies, "end": end}
+
+    def peer_relog(self, conn, q, body, **_):
+        n = sync.relog(conn, list(body.get("copies", [])))
+        if n and self.syncer:
+            self.syncer.request_poke()
+        return {"ok": True, "announced": n}
+
     def _owned_copy(self, conn, body) -> tuple[int, str]:
         node_id = str(body.get("node_id", ""))
         if index.owner_of(conn, node_id) != nodes.self_id(conn):
@@ -1410,9 +1474,9 @@ class Api:
                              {"from": body["from"], "to": paths.normalize(str(body["to"]))})
         return {"ok": True}
 
-    def peer_poke(self, conn, q, body, **_):
+    def peer_poke(self, conn, q, body, caller=None, **_):
         if self.syncer:
-            self.syncer.request_sync()
+            self.syncer.request_sync(caller)
         return {"ok": True}
 
     def peer_unpair(self, conn, q, body, caller=None, **_):
@@ -1525,6 +1589,7 @@ class _Handler(BaseHTTPRequestHandler):
     def _handle(self, method: str) -> None:
         length = int(self.headers.get("Content-Length") or 0)
         if length > MAX_BODY:
+            self.close_connection = True      # its body is still on the way: nothing can follow
             self._send(413, {"error": "request too large"})
             return
         body = self.rfile.read(length) if length else b""
